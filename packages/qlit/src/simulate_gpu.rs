@@ -67,6 +67,7 @@ impl GpuContext {
                 label: None,
                 required_features: Default::default(),
                 required_limits: adapter.limits(),
+                default_queue: Default::default(),
                 experimental_features: Default::default(),
                 memory_hints: Default::default(),
                 trace: Default::default(),
