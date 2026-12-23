@@ -172,19 +172,6 @@ impl PyConfig {
             debug_info,
         }
     }
-
-    fn __repr__(&self) -> String {
-        let max_threads = self
-            .max_threads
-            .map_or("None".to_owned(), |count| count.to_string());
-        let py_bool = |b| if b { "True" } else { "False" };
-        format!(
-            "Config(max_threads={max_threads}, memory_budget={}, require_hardware_gpu={}, debug_info={})",
-            self.memory_budget,
-            py_bool(self.require_hardware_gpu),
-            py_bool(self.debug_info),
-        )
-    }
 }
 impl From<PyConfig> for Config {
     fn from(config: PyConfig) -> Self {
@@ -230,7 +217,7 @@ fn py_simulate_circuit(
     Ok(simulate_circuit(
         &parse_basis_state(w, circuit.qubits())?,
         &circuit.0,
-        &config.map_or_else(Config::default, Into::into),
+        &config.map(Config::from).unwrap_or_default(),
     ))
 }
 
@@ -244,7 +231,7 @@ fn py_simulate_circuit_gpu(
     Ok(simulate_circuit_gpu(
         &parse_basis_state(w, circuit.qubits())?,
         &circuit.0,
-        &config.map_or_else(Config::default, Into::into),
+        &config.map(Config::from).unwrap_or_default(),
     ))
 }
 
@@ -258,7 +245,7 @@ fn py_simulate_circuit_hybrid(
     Ok(simulate_circuit_hybrid(
         &parse_basis_state(w, circuit.qubits())?,
         &circuit.0,
-        &config.map_or_else(Config::default, Into::into),
+        &config.map(Config::from).unwrap_or_default(),
     ))
 }
 

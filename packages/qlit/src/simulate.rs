@@ -45,19 +45,21 @@ pub fn simulate_circuit(w: &BitString, circuit: &Circuit, config: &Config) -> Co
         pool_threads(config.max_threads, 0),
         2usize.saturating_pow(t.try_into().unwrap_or(u32::MAX)),
     );
-    if config.debug_info {
-        log_debug_info(format_args!("using {threads} CPU thread(s)"));
-    }
     let threads_log2 = threads
         .next_power_of_two()
         .ilog2()
         .try_into()
         .unwrap_or(usize::MAX);
-    let max_batch_size_log2 = max_batch_size_log2(config.memory_budget, w_len, threads);
+    let max_batch_size_log2 =
+        ExtendedTableau::max_capacity_log2(w_len, config.memory_budget / threads as u64);
     // Hint that there should be at least one batch per thread.
     let circuit_planned = plan(&circuit_decomposed, threads_log2, max_batch_size_log2);
     if config.debug_info {
-        log_plan(&circuit_planned);
+        log_debug_info(format_args!(
+            "CPU: {threads} threads, 2^{} batches of up to 2^{} states",
+            circuit_planned.sequential_gates(),
+            circuit_planned.fork_gates(),
+        ));
     }
     let path_len = circuit_planned.sequential_gates();
 
@@ -111,12 +113,16 @@ pub fn simulate_circuit_gpu(w: &BitString, circuit: &Circuit, config: &Config) -
 
     let gpu = get_gpu(config);
     let max_batch_size_log2 = min(
-        max_batch_size_log2(config.memory_budget, w_len, 1),
+        ExtendedTableau::max_capacity_log2(w_len, config.memory_budget),
         gpu.max_batch_size_log2(n),
     );
     let circuit_planned = plan(&circuit_decomposed, 0, max_batch_size_log2);
     if config.debug_info {
-        log_plan(&circuit_planned);
+        log_debug_info(format_args!(
+            "GPU: 2^{} batches of up to 2^{} states",
+            circuit_planned.sequential_gates(),
+            circuit_planned.fork_gates(),
+        ));
     }
     let path_len = circuit_planned.sequential_gates();
 
@@ -159,11 +165,6 @@ pub fn simulate_circuit_hybrid(w: &BitString, circuit: &Circuit, config: &Config
         pool_threads(config.max_threads, 1),
         2usize.saturating_pow(t.try_into().unwrap_or(u32::MAX)),
     );
-    if config.debug_info {
-        log_debug_info(format_args!(
-            "using {threads} CPU thread(s) in addition to the one driving the GPU"
-        ));
-    }
     let threads_log2 = threads
         .next_power_of_two()
         .ilog2()
@@ -172,13 +173,17 @@ pub fn simulate_circuit_hybrid(w: &BitString, circuit: &Circuit, config: &Config
 
     let max_batch_size_log2 = min(
         // One tableau per CPU thread, and one for the GPU simulator.
-        max_batch_size_log2(config.memory_budget, w_len, threads + 1),
+        ExtendedTableau::max_capacity_log2(w_len, config.memory_budget / (threads as u64 + 1)),
         gpu.max_batch_size_log2(n),
     );
     // Hint that there should be at least one batch per thread.
     let circuit_planned = plan(&circuit_decomposed, threads_log2, max_batch_size_log2);
     if config.debug_info {
-        log_plan(&circuit_planned);
+        log_debug_info(format_args!(
+            "Hybrid: GPU + {threads} CPU threads, 2^{} batches of up to 2^{} states",
+            circuit_planned.sequential_gates(),
+            circuit_planned.fork_gates(),
+        ));
     }
     let path_len = circuit_planned.sequential_gates();
 
@@ -235,35 +240,13 @@ fn pool_threads(max_threads: MaxThreads, reserved: usize) -> usize {
     }
 }
 
-/// The log2 (rounded down) of the largest batch size for which
-/// the given number of tableaus with `n` qubits stay within `memory_budget` bytes in total.
-fn max_batch_size_log2(memory_budget: u64, n: usize, tableaus: usize) -> usize {
-    // Allocations can never exceed isize::MAX, which matters on 32-bit platforms.
-    let budget = min(u128::from(memory_budget), isize::MAX as u128);
-    (1..usize::BITS as usize)
-        .take_while(|&batch_size_log2| {
-            tableaus as u128 * ExtendedTableau::memory_bytes(n, batch_size_log2) <= budget
-        })
-        .last()
-        .unwrap_or(0)
-}
-
-fn log_plan(circuit: &CircuitPlanned) {
-    log_debug_info(format_args!(
-        "running 2^{} batches of up to 2^{} states",
-        circuit.sequential_gates(),
-        circuit.fork_gates()
-    ));
-}
-
 fn run_cpu(w: &BitString, circuit: &CircuitPlanned, path: &[bool]) -> Complex<f64> {
     use GatePlanned::*;
 
     let n: usize = circuit.qubits().try_into().expect(N_TOO_LARGE);
     let batch_size_log2 = circuit.fork_gates();
     let mut xs = BitStringArray::new(n, 1 << batch_size_log2);
-    let mut x_coeffs = Vec::with_capacity(1 << batch_size_log2);
-    x_coeffs.push(Complex::ONE);
+    let mut x_coeffs = vec![Complex::ONE];
     let mut g = ExtendedTableau::zero(n, batch_size_log2);
     let mut path_index = 0;
     for &gate in circuit.gates() {
@@ -483,16 +466,6 @@ mod test {
             assert_eq!(pool_threads(count(100), 0), 4);
             assert_eq!(pool_threads(count(100), 1), 4);
         });
-    }
-
-    #[test]
-    fn test_max_batch_size_log2() {
-        let size = ExtendedTableau::memory_bytes(10, 10) as u64;
-        assert_eq!(max_batch_size_log2(0, 10, 1), 0);
-        assert_eq!(max_batch_size_log2(size - 1, 10, 1), 9);
-        assert_eq!(max_batch_size_log2(size, 10, 1), 10);
-        assert_eq!(max_batch_size_log2(3 * size - 1, 10, 3), 9);
-        assert_eq!(max_batch_size_log2(3 * size, 10, 3), 10);
     }
 
     #[test]

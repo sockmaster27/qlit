@@ -1,3 +1,4 @@
+use std::cmp::{max, min};
 use std::fmt::Debug;
 use std::mem;
 
@@ -68,12 +69,16 @@ impl ExtendedTableau {
         g
     }
 
-    /// The size of a tableau created by [`Self::zero`], in bytes.
-    pub fn memory_bytes(n: usize, capacity_log2: usize) -> u128 {
-        let columns = 2 * n as u128 + 1 + capacity_log2 as u128;
-        let tableau = column_block_length(n) as u128 * columns * size_of::<BitBlock>() as u128;
-        let output = size_of::<Complex<f64>>() as u128 * (1 << capacity_log2);
-        tableau + output
+    /// The largest `capacity_log2` for which a tableau with `n` qubits takes up at most `max_bytes`.
+    /// Returns 0 if there is none.
+    pub fn max_capacity_log2(n: usize, max_bytes: u64) -> usize {
+        // The number of c columns is itself bounded by the number of bits in a usize.
+        let tableau_bytes =
+            (tableau_block_length(n, usize::BITS as usize) * size_of::<BitBlock>()) as u64;
+        // Allocations can't exceed isize::MAX, which matters on 32-bit platforms.
+        let output_bytes = min(max_bytes, isize::MAX as u64).saturating_sub(tableau_bytes);
+        let states = output_bytes / size_of::<Complex<f64>>() as u64;
+        max(states, 1).ilog2() as usize
     }
 
     #[cfg(test)]
@@ -287,7 +292,7 @@ impl ExtendedTableau {
             None => (Complex::ZERO, vec![]),
             Some(row) => {
                 let r = self.stabilizer_matrix_entry_phase_part(row);
-                let mut signs = Vec::with_capacity(contained_states);
+                let mut signs = vec![];
                 for s in 0..contained_states {
                     signs.push(self.stabilizer_matrix_entry_sign_part(
                         s,
@@ -878,6 +883,21 @@ mod test {
     use rand::{RngExt, SeedableRng};
 
     use super::*;
+
+    #[test]
+    fn test_max_capacity_log2() {
+        // 1 block per column, with 2 * 10 + 1 + 64 columns.
+        let tableau_bytes = 8 * (21 + u64::from(usize::BITS));
+        assert_eq!(ExtendedTableau::max_capacity_log2(10, 0), 0);
+        assert_eq!(
+            ExtendedTableau::max_capacity_log2(10, tableau_bytes + 16 * 1024 - 1),
+            9
+        );
+        assert_eq!(
+            ExtendedTableau::max_capacity_log2(10, tableau_bytes + 16 * 1024),
+            10
+        );
+    }
 
     #[test]
     fn zero() {

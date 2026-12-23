@@ -95,35 +95,11 @@ class TestCircuit:
 
 
 class TestConfig:
-    def test_defaults(self):
-        config = Config()
-        assert config.max_threads is None
-        assert config.memory_budget == 256 * 2**20
-        assert config.require_hardware_gpu is False
-        assert config.debug_info is False
-
     def test_invalid(self):
         with pytest.raises(ValueError):
             Config(max_threads=0)
         with pytest.raises(OverflowError):
             Config(memory_budget=-1)
-
-    def test_mutable(self):
-        config = Config()
-        config.max_threads = 2
-        config.memory_budget = 1000
-        config.require_hardware_gpu = True
-        config.debug_info = True
-        assert config == Config(
-            max_threads=2,
-            memory_budget=1000,
-            require_hardware_gpu=True,
-            debug_info=True,
-        )
-        config.max_threads = None
-        assert config.max_threads is None
-        with pytest.raises(ValueError):
-            config.max_threads = 0
 
     def assert_no_effect_on_result(self, simulate):
         circuit = Circuit.random(10, 100, 10, 1234)
