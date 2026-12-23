@@ -62,6 +62,12 @@ impl GpuContext {
     async fn new() -> GpuContext {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+        if std::env::var_os("QLIT_LOG_GPU_INFO").is_some() {
+            // Write to stderr directly rather than via `eprintln!`,
+            // so that the test harness doesn't capture it.
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "qlit: {:?}", adapter.get_info());
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: None,
