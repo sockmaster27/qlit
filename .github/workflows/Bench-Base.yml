@@ -12,6 +12,9 @@ jobs:
         runs-on: lille
         container:
             image: localhost:5000/qlit-bench-runner
+        env:
+            # Log the GPU adapter/driver in use, to aid debugging GPU issues on the runner.
+            QLIT_LOG_GPU_INFO: 1
         steps:
             - uses: actions/checkout@v7
             - uses: bencherdev/bencher@main
