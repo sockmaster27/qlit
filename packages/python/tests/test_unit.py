@@ -4,6 +4,7 @@ from math import cos, inf, nan, pi, sin, sqrt
 import pytest
 from qlit import (
     Circuit,
+    Config,
     Gate,
     simulate_circuit,
     simulate_circuit_gpu,
@@ -91,6 +92,61 @@ class TestCircuit:
             Circuit(8, [Gate.U(0.0, 0.0, -inf, 4)])
         with pytest.raises(ValueError):
             Circuit(8, [Gate.H(0), Gate.Rz(1.0, 0), Gate.Rx(nan, 0)])
+
+
+class TestConfig:
+    def test_defaults(self):
+        config = Config()
+        assert config.max_threads is None
+        assert config.memory_budget == 256 * 2**20
+        assert config.require_hardware_gpu is False
+        assert config.debug_info is False
+
+    def test_invalid(self):
+        with pytest.raises(ValueError):
+            Config(max_threads=0)
+        with pytest.raises(OverflowError):
+            Config(memory_budget=-1)
+
+    def test_mutable(self):
+        config = Config()
+        config.max_threads = 2
+        config.memory_budget = 1000
+        config.require_hardware_gpu = True
+        config.debug_info = True
+        assert config == Config(
+            max_threads=2,
+            memory_budget=1000,
+            require_hardware_gpu=True,
+            debug_info=True,
+        )
+        config.max_threads = None
+        assert config.max_threads is None
+        with pytest.raises(ValueError):
+            config.max_threads = 0
+
+    def assert_no_effect_on_result(self, simulate):
+        circuit = Circuit.random(10, 100, 10, 1234)
+        w = "0" * 10
+        expected = simulate(w, circuit)
+        for config in [
+            Config(max_threads=1),
+            Config(max_threads=2, memory_budget=0),
+            # Also serves to show the GPU adapter/driver etc. in the CI logs.
+            Config(debug_info=True),
+        ]:
+            assert simulate(w, circuit, config) == pytest.approx(expected, rel=DELTA, abs=DELTA)
+
+    def test_cpu(self):
+        self.assert_no_effect_on_result(simulate_circuit)
+
+    @pytest.mark.gpu
+    def test_gpu(self):
+        self.assert_no_effect_on_result(simulate_circuit_gpu)
+
+    @pytest.mark.gpu
+    def test_hybrid(self):
+        self.assert_no_effect_on_result(simulate_circuit_hybrid)
 
 
 class TestCpu:

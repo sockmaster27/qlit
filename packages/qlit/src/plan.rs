@@ -8,9 +8,6 @@ use crate::{
     utils::{INDEX_TOO_LARGE, N_TOO_LARGE},
 };
 
-/// TODO: Find an optimal value for this.
-const MAX_BATCH_SIZE_LOG2: usize = 20;
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GatePlanned {
     X(u32),
@@ -60,7 +57,13 @@ impl CircuitPlanned {
 ///
 /// - `min_sequential_gates`: Soft hint for minimum number of sequential gates to be included in the circuit.
 ///     Useful for taking advantage of available parallelism.
-pub fn plan(circuit: &CircuitDecomposed, min_sequential_gates: usize) -> CircuitPlanned {
+/// - `max_batch_size_log2`: Hard limit on the number of fork gates to be included in the circuit,
+///     as each one doubles the number of states that must be kept in memory simultaneously.
+pub fn plan(
+    circuit: &CircuitDecomposed,
+    min_sequential_gates: usize,
+    max_batch_size_log2: usize,
+) -> CircuitPlanned {
     use GatePlanned::*;
 
     let n: usize = circuit.qubits().try_into().expect(N_TOO_LARGE);
@@ -150,9 +153,9 @@ pub fn plan(circuit: &CircuitDecomposed, min_sequential_gates: usize) -> Circuit
     // Delete the forks with the fewest dependents first.
     let mut order: Vec<usize> = (0..dedup_dependencies.len()).collect();
     order.sort_by_key(|&ordinal| dedup_dependencies[ordinal].1.len());
-    // Delete the least possible number of forks to satisfy MAX_BATCH_SIZE_LOG2 and min_path_len
+    // Delete the least possible number of forks to satisfy max_batch_size_log2 and min_path_len
     let to_delete = max(
-        fork_gates.saturating_sub(MAX_BATCH_SIZE_LOG2),
+        fork_gates.saturating_sub(max_batch_size_log2),
         // min_path_len should never cause a PizDeduplicate to disappear,
         // so bound it by number of forks with no dependents.
         min(
@@ -297,12 +300,23 @@ mod test {
     }
 
     #[test]
+    fn plan_respects_max_batch_size_log2() {
+        let circuit = Circuit::new(3, [H(0), H(1), H(2), T(0), T(1), T(2), T(0), T(2)]).unwrap();
+        let decomposed = decompose(&circuit);
+        for (max_batch_size_log2, sequential_gates) in [(3, 0), (2, 1), (1, 3), (0, 5)] {
+            let planned = plan(&decomposed, 0, max_batch_size_log2);
+            assert_eq!(planned.fork_gates(), max_batch_size_log2);
+            assert_eq!(planned.sequential_gates(), sequential_gates);
+        }
+    }
+
+    #[test]
     fn plan_deletes_forks_with_fewest_dependents() {
         // Forks: T0 (ordinal 0), T1 (ordinal 1), T2 (ordinal 2).
         // Deduplicates: T0 again (c = 0b001) and T2 again (c = 0b100).
         let circuit = Circuit::new(3, [H(0), H(1), H(2), T(0), T(1), T(2), T(0), T(2)]).unwrap();
         let decomposed = decompose(&circuit);
-        let planned = plan(&decomposed, 2);
+        let planned = plan(&decomposed, 2, usize::MAX);
 
         assert_eq!(planned.sequential_gates(), 1);
         assert_eq!(planned.fork_gates(), 2);

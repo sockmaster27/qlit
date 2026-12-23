@@ -1,5 +1,5 @@
 use std::{
-    cmp::max,
+    cmp::{max, min},
     mem,
     sync::{
         Arc, OnceLock,
@@ -13,9 +13,10 @@ use wgpu::util::DeviceExt;
 
 use crate::{
     BitString,
+    config::Config,
     plan::{CircuitPlanned, GatePlanned},
     tableau::ExtendedTableau,
-    utils::{INDEX_TOO_LARGE, N_TOO_LARGE},
+    utils::{INDEX_TOO_LARGE, N_TOO_LARGE, log_debug_info},
 };
 
 type BitBlock = u32;
@@ -31,16 +32,40 @@ const COMPLEX_SIZE: u64 = 2 * size_of::<f32>() as u64;
 /// This will happen automatically the first time it's needed,
 /// but this can be called to pre-empt that work at a more appropriate time.
 pub fn initialize_gpu() {
-    get_gpu();
+    get_or_init_gpu();
 }
-fn get_gpu() -> &'static GpuContext {
+fn get_or_init_gpu() -> &'static GpuContext {
     GPU_CONTEXT.get_or_init(|| pollster::block_on(GpuContext::new()))
+}
+
+/// Get the global GPU context.
+///
+/// # Panics
+/// If the adapter does not satisfy `config`.
+///
+/// The context is shared between all simulations,
+/// so anything specific to `config` must be handled here rather than when initializing it.
+pub fn get_gpu(config: &Config) -> &'static GpuContext {
+    let gpu = get_or_init_gpu();
+    if config.debug_info {
+        log_debug_info(format_args!("{:?}", gpu.adapter_info));
+    }
+    check_adapter(&gpu.adapter_info, config);
+    gpu
+}
+fn check_adapter(info: &wgpu::AdapterInfo, config: &Config) {
+    assert!(
+        !(config.require_hardware_gpu && info.device_type == wgpu::DeviceType::Cpu),
+        "A hardware GPU is required, but only a software adapter is available: {}",
+        info.name
+    );
 }
 
 /// The global GPU context.
 /// Includes the initialized device, compiled shaders, etc.
 static GPU_CONTEXT: OnceLock<GpuContext> = OnceLock::new();
-struct GpuContext {
+pub struct GpuContext {
+    adapter_info: wgpu::AdapterInfo,
     device: wgpu::Device,
     queue: wgpu::Queue,
 
@@ -61,13 +86,15 @@ struct GpuContext {
 impl GpuContext {
     async fn new() -> GpuContext {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = instance.request_adapter(&Default::default()).await.unwrap();
-        if std::env::var_os("QLIT_LOG_GPU_INFO").is_some() {
-            // Write to stderr directly rather than via `eprintln!`,
-            // so that the test harness doesn't capture it.
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "qlit: {:?}", adapter.get_info());
-        }
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                // Without a preference, the first adapter found is used,
+                // which may be a software one even when there is a hardware GPU available.
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: None,
@@ -490,6 +517,7 @@ impl GpuContext {
             });
 
         GpuContext {
+            adapter_info: adapter.get_info(),
             device,
             queue,
 
@@ -507,6 +535,11 @@ impl GpuContext {
             update_before_h_pipeline,
             compute_output_pipeline,
         }
+    }
+
+    /// The log2 (rounded down) of the largest batch size supported by the device, regardless of the amount of memory available.
+    pub fn max_batch_size_log2(&self, n: u32) -> usize {
+        max_batch_size_log2(&self.device.limits(), n)
     }
 }
 
@@ -542,9 +575,7 @@ pub struct GpuSimulator<'a> {
     compute_output_bind_group: wgpu::BindGroup,
 }
 impl<'a> GpuSimulator<'a> {
-    pub fn new(circuit: &'a CircuitPlanned, w: &BitString) -> Self {
-        let gpu = get_gpu();
-
+    pub fn new(gpu: &'static GpuContext, circuit: &'a CircuitPlanned, w: &BitString) -> Self {
         let n: u32 = circuit.qubits();
         let batch_size_log2 = circuit.fork_gates();
         let path_length: u32 = circuit
@@ -580,7 +611,7 @@ impl<'a> GpuSimulator<'a> {
         });
         let ws_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ws"),
-            size: u64::from(n.div_ceil(BLOCK_SIZE)) * max_batches_u64 * BLOCK_SIZE_BYTES,
+            size: ws_size(n, max_batches_u64),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1264,6 +1295,30 @@ fn index(a: u32) -> usize {
     a.try_into().expect(INDEX_TOO_LARGE)
 }
 
+/// See [`GpuContext::max_batch_size_log2`].
+fn max_batch_size_log2(limits: &wgpu::Limits, n: u32) -> usize {
+    let max_buffer_size = min(
+        limits.max_buffer_size,
+        limits.max_storage_buffer_binding_size,
+    );
+    let max_workgroups = limits.max_compute_workgroups_per_dimension;
+    // State indices must fit in a u32
+    (1..32)
+        .take_while(|&batch_size_log2| {
+            let states: u32 = 1 << batch_size_log2;
+            states.div_ceil(WORKGROUP_SIZE) <= max_workgroups
+                && max(ws_size(n, states.into()), COMPLEX_SIZE * u64::from(states))
+                    <= max_buffer_size
+        })
+        .last()
+        .unwrap_or(0)
+}
+
+/// Get the size of the `ws` buffer in bytes.
+fn ws_size(n: u32, states: u64) -> u64 {
+    u64::from(n.div_ceil(BLOCK_SIZE)) * states * BLOCK_SIZE_BYTES
+}
+
 /// Get the length of `HRow` in the shader, in u32s.
 fn h_row_length(n: u32) -> u32 {
     // qubit, ratio (2) and c_mask, followed by a z bit per qubit.
@@ -1319,4 +1374,47 @@ fn bytes_to_complex(bytes: &[u8]) -> impl Iterator<Item = Complex<f64>> {
             f32::from_ne_bytes(im_b).into(),
         )
     })
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn check_adapter_type(device_type: wgpu::DeviceType, require_hardware_gpu: bool) {
+        check_adapter(
+            &wgpu::AdapterInfo::new(device_type, wgpu::Backend::Vulkan),
+            &Config {
+                require_hardware_gpu,
+                ..Config::default()
+            },
+        );
+    }
+
+    #[test]
+    fn test_check_adapter() {
+        check_adapter_type(wgpu::DeviceType::Cpu, false);
+        check_adapter_type(wgpu::DeviceType::IntegratedGpu, false);
+        check_adapter_type(wgpu::DeviceType::IntegratedGpu, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "A hardware GPU is required")]
+    fn test_check_adapter_rejects_software() {
+        check_adapter_type(wgpu::DeviceType::Cpu, true);
+    }
+
+    #[test]
+    fn test_max_batch_size_log2() {
+        let limits = wgpu::Limits {
+            max_buffer_size: 1 << 28,
+            max_storage_buffer_binding_size: 1 << 27,
+            max_compute_workgroups_per_dimension: 65535,
+            ..Default::default()
+        };
+        // Limited by number of workgroups
+        assert_eq!(max_batch_size_log2(&limits, 10), 21);
+        // Limited by size of ws: 128 bytes per state
+        assert_eq!(max_batch_size_log2(&limits, 1024), 20);
+        assert_eq!(max_batch_size_log2(&limits, 1025), 19);
+    }
 }

@@ -11,15 +11,16 @@ use std::{
 use num_complex::Complex;
 
 #[cfg(feature = "gpu")]
-use crate::simulate_gpu::GpuSimulator;
+use crate::simulate_gpu::{GpuSimulator, get_gpu};
 
 use crate::{
     Circuit,
     bitstring::{BitString, BitStringArray},
+    config::{Config, MaxThreads},
     decompose::decompose,
     plan::{CircuitPlanned, GatePlanned, plan},
     tableau::ExtendedTableau,
-    utils::{INDEX_TOO_LARGE, N_TOO_LARGE},
+    utils::{INDEX_TOO_LARGE, N_TOO_LARGE, log_debug_info},
 };
 
 /// Compute the coefficient of the given basis state, `w`,
@@ -29,7 +30,7 @@ use crate::{
 ///
 /// # Panics
 /// If `w` has a length different from `circuit.qubits()`.
-pub fn simulate_circuit(w: &BitString, circuit: &Circuit) -> Complex<f64> {
+pub fn simulate_circuit(w: &BitString, circuit: &Circuit, config: &Config) -> Complex<f64> {
     let circuit_decomposed = decompose(circuit);
     let w_len = w.len();
     let n = circuit_decomposed.qubits();
@@ -41,16 +42,23 @@ pub fn simulate_circuit(w: &BitString, circuit: &Circuit) -> Complex<f64> {
     );
 
     let threads = min(
-        rayon::current_num_threads(),
+        pool_threads(config.max_threads, 0),
         2usize.saturating_pow(t.try_into().unwrap_or(u32::MAX)),
     );
+    if config.debug_info {
+        log_debug_info(format_args!("using {threads} CPU thread(s)"));
+    }
     let threads_log2 = threads
         .next_power_of_two()
         .ilog2()
         .try_into()
         .unwrap_or(usize::MAX);
+    let max_batch_size_log2 = max_batch_size_log2(config.memory_budget, w_len, threads);
     // Hint that there should be at least one batch per thread.
-    let circuit_planned = plan(&circuit_decomposed, threads_log2);
+    let circuit_planned = plan(&circuit_decomposed, threads_log2, max_batch_size_log2);
+    if config.debug_info {
+        log_plan(&circuit_planned);
+    }
     let path_len = circuit_planned.sequential_gates();
 
     let next_path = Mutex::new(vec![false; path_len]);
@@ -58,22 +66,24 @@ pub fn simulate_circuit(w: &BitString, circuit: &Circuit) -> Complex<f64> {
     let done = AtomicBool::new(false);
 
     rayon::in_place_scope(|s| {
-        s.spawn_broadcast(|_, _| {
-            let mut w_coeff_local = Complex::ZERO;
-            loop {
-                let mut next_path_locked = next_path.lock().unwrap();
-                if done.load(Ordering::SeqCst) {
-                    break;
+        for _ in 0..threads {
+            s.spawn(|_| {
+                let mut w_coeff_local = Complex::ZERO;
+                loop {
+                    let mut next_path_locked = next_path.lock().unwrap();
+                    if done.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let path = next_path_locked.clone();
+                    done.store(increment_path(&mut *next_path_locked), Ordering::SeqCst);
+                    drop(next_path_locked);
+
+                    w_coeff_local += run_cpu(w, &circuit_planned, &path);
                 }
-                let path = next_path_locked.clone();
-                done.store(increment_path(&mut *next_path_locked), Ordering::SeqCst);
-                drop(next_path_locked);
 
-                w_coeff_local += run_cpu(w, &circuit_planned, &path);
-            }
-
-            *w_coeff.lock().unwrap() += w_coeff_local;
-        });
+                *w_coeff.lock().unwrap() += w_coeff_local;
+            });
+        }
     });
 
     w_coeff.into_inner().unwrap()
@@ -85,9 +95,11 @@ pub fn simulate_circuit(w: &BitString, circuit: &Circuit) -> Complex<f64> {
 /// This implementation runs primarily on the GPU.
 ///
 /// # Panics
-/// If `w` has a length different from `circuit.qubits()`.
+/// - If `w` has a length different from `circuit.qubits()`.
+/// - If no GPU adapter is available.
+/// - If `config.require_hardware_gpu` is set, and only a software GPU adapter is available.
 #[cfg(feature = "gpu")]
-pub fn simulate_circuit_gpu(w: &BitString, circuit: &Circuit) -> Complex<f64> {
+pub fn simulate_circuit_gpu(w: &BitString, circuit: &Circuit, config: &Config) -> Complex<f64> {
     let circuit_decomposed = decompose(circuit);
     let w_len = w.len();
     let n = circuit_decomposed.qubits();
@@ -97,12 +109,20 @@ pub fn simulate_circuit_gpu(w: &BitString, circuit: &Circuit) -> Complex<f64> {
         "Basis state with length {w_len} does not match circuit with {n} qubits"
     );
 
-    let circuit_planned = plan(&circuit_decomposed, 0);
+    let gpu = get_gpu(config);
+    let max_batch_size_log2 = min(
+        max_batch_size_log2(config.memory_budget, w_len, 1),
+        gpu.max_batch_size_log2(n),
+    );
+    let circuit_planned = plan(&circuit_decomposed, 0, max_batch_size_log2);
+    if config.debug_info {
+        log_plan(&circuit_planned);
+    }
     let path_len = circuit_planned.sequential_gates();
 
     let mut path = vec![false; path_len];
     let mut w_coeff = Complex::ZERO;
-    let mut g = GpuSimulator::new(&circuit_planned, w);
+    let mut g = GpuSimulator::new(gpu, &circuit_planned, w);
     let mut done = false;
     while !done {
         w_coeff += g.run(&path);
@@ -117,9 +137,11 @@ pub fn simulate_circuit_gpu(w: &BitString, circuit: &Circuit) -> Complex<f64> {
 /// This implementation utilizes both the CPU and GPU in parallel.
 ///
 /// # Panics
-/// If `w` has a length different from `circuit.qubits()`.
+/// - If `w` has a length different from `circuit.qubits()`.
+/// - If no GPU adapter is available.
+/// - If `config.require_hardware_gpu` is set, and only a software GPU adapter is available.
 #[cfg(feature = "gpu")]
-pub fn simulate_circuit_hybrid(w: &BitString, circuit: &Circuit) -> Complex<f64> {
+pub fn simulate_circuit_hybrid(w: &BitString, circuit: &Circuit, config: &Config) -> Complex<f64> {
     let circuit_decomposed = decompose(circuit);
     let w_len = w.len();
     let n = circuit_decomposed.qubits();
@@ -130,21 +152,37 @@ pub fn simulate_circuit_hybrid(w: &BitString, circuit: &Circuit) -> Complex<f64>
         "Basis state with length {w_len} does not match circuit with {n} qubits"
     );
 
+    let gpu = get_gpu(config);
+
+    // The calling thread drives the GPU, and so counts towards the maximum too.
     let threads = min(
-        rayon::current_num_threads(),
+        pool_threads(config.max_threads, 1),
         2usize.saturating_pow(t.try_into().unwrap_or(u32::MAX)),
     );
+    if config.debug_info {
+        log_debug_info(format_args!(
+            "using {threads} CPU thread(s) in addition to the one driving the GPU"
+        ));
+    }
     let threads_log2 = threads
         .next_power_of_two()
         .ilog2()
         .try_into()
         .unwrap_or(usize::MAX);
 
+    let max_batch_size_log2 = min(
+        // One tableau per CPU thread, and one for the GPU simulator.
+        max_batch_size_log2(config.memory_budget, w_len, threads + 1),
+        gpu.max_batch_size_log2(n),
+    );
     // Hint that there should be at least one batch per thread.
-    let circuit_planned = plan(&circuit_decomposed, threads_log2);
+    let circuit_planned = plan(&circuit_decomposed, threads_log2, max_batch_size_log2);
+    if config.debug_info {
+        log_plan(&circuit_planned);
+    }
     let path_len = circuit_planned.sequential_gates();
 
-    let mut gpu_sim = GpuSimulator::new(&circuit_planned, w);
+    let mut gpu_sim = GpuSimulator::new(gpu, &circuit_planned, w);
 
     let mut w_coeff_local = Complex::<f64>::ZERO;
     let next_path = Mutex::new(vec![false; path_len]);
@@ -152,22 +190,24 @@ pub fn simulate_circuit_hybrid(w: &BitString, circuit: &Circuit) -> Complex<f64>
     let done = AtomicBool::new(false);
 
     rayon::in_place_scope(|s| {
-        s.spawn_broadcast(|_, _| {
-            let mut w_coeff_local = Complex::ZERO;
-            loop {
-                let mut next_path_locked = next_path.lock().unwrap();
-                if done.load(Ordering::SeqCst) {
-                    break;
+        for _ in 0..threads {
+            s.spawn(|_| {
+                let mut w_coeff_local = Complex::ZERO;
+                loop {
+                    let mut next_path_locked = next_path.lock().unwrap();
+                    if done.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let path = next_path_locked.clone();
+                    done.store(increment_path(&mut *next_path_locked), Ordering::SeqCst);
+                    drop(next_path_locked);
+
+                    w_coeff_local += run_cpu(w, &circuit_planned, &path);
                 }
-                let path = next_path_locked.clone();
-                done.store(increment_path(&mut *next_path_locked), Ordering::SeqCst);
-                drop(next_path_locked);
 
-                w_coeff_local += run_cpu(w, &circuit_planned, &path);
-            }
-
-            *w_coeff.lock().unwrap() += w_coeff_local;
-        });
+                *w_coeff.lock().unwrap() += w_coeff_local;
+            });
+        }
 
         loop {
             let mut next_path_locked = next_path.lock().unwrap();
@@ -185,13 +225,45 @@ pub fn simulate_circuit_hybrid(w: &BitString, circuit: &Circuit) -> Complex<f64>
     w_coeff_local + w_coeff.into_inner().unwrap()
 }
 
+/// The number of threads to use from the current thread pool,
+/// when `reserved` threads outside of the pool also take part in the simulation.
+fn pool_threads(max_threads: MaxThreads, reserved: usize) -> usize {
+    let available = rayon::current_num_threads();
+    match max_threads {
+        MaxThreads::Auto => available,
+        MaxThreads::Count(count) => min(count.get().saturating_sub(reserved), available),
+    }
+}
+
+/// The log2 (rounded down) of the largest batch size for which
+/// the given number of tableaus with `n` qubits stay within `memory_budget` bytes in total.
+fn max_batch_size_log2(memory_budget: u64, n: usize, tableaus: usize) -> usize {
+    // Allocations can never exceed isize::MAX, which matters on 32-bit platforms.
+    let budget = min(u128::from(memory_budget), isize::MAX as u128);
+    (1..usize::BITS as usize)
+        .take_while(|&batch_size_log2| {
+            tableaus as u128 * ExtendedTableau::memory_bytes(n, batch_size_log2) <= budget
+        })
+        .last()
+        .unwrap_or(0)
+}
+
+fn log_plan(circuit: &CircuitPlanned) {
+    log_debug_info(format_args!(
+        "running 2^{} batches of up to 2^{} states",
+        circuit.sequential_gates(),
+        circuit.fork_gates()
+    ));
+}
+
 fn run_cpu(w: &BitString, circuit: &CircuitPlanned, path: &[bool]) -> Complex<f64> {
     use GatePlanned::*;
 
     let n: usize = circuit.qubits().try_into().expect(N_TOO_LARGE);
     let batch_size_log2 = circuit.fork_gates();
     let mut xs = BitStringArray::new(n, 1 << batch_size_log2);
-    let mut x_coeffs = vec![Complex::ONE];
+    let mut x_coeffs = Vec::with_capacity(1 << batch_size_log2);
+    x_coeffs.push(Complex::ONE);
     let mut g = ExtendedTableau::zero(n, batch_size_log2);
     let mut path_index = 0;
     for &gate in circuit.gates() {
@@ -394,6 +466,34 @@ fn xor_pairs(len: usize, c: usize) -> impl Iterator<Item = (usize, usize)> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_pool_threads() {
+        let count = |n: usize| MaxThreads::Count(n.try_into().unwrap());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            assert_eq!(pool_threads(MaxThreads::Auto, 0), 4);
+            assert_eq!(pool_threads(MaxThreads::Auto, 1), 4);
+            assert_eq!(pool_threads(count(3), 0), 3);
+            assert_eq!(pool_threads(count(3), 1), 2);
+            assert_eq!(pool_threads(count(1), 1), 0);
+            assert_eq!(pool_threads(count(100), 0), 4);
+            assert_eq!(pool_threads(count(100), 1), 4);
+        });
+    }
+
+    #[test]
+    fn test_max_batch_size_log2() {
+        let size = ExtendedTableau::memory_bytes(10, 10) as u64;
+        assert_eq!(max_batch_size_log2(0, 10, 1), 0);
+        assert_eq!(max_batch_size_log2(size - 1, 10, 1), 9);
+        assert_eq!(max_batch_size_log2(size, 10, 1), 10);
+        assert_eq!(max_batch_size_log2(3 * size - 1, 10, 3), 9);
+        assert_eq!(max_batch_size_log2(3 * size, 10, 3), 10);
+    }
 
     #[test]
     fn test_xor_pairs2() {

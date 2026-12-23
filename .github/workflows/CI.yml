@@ -20,11 +20,10 @@ permissions:
 
 env:
     RUSTFLAGS: -D warnings
-    # Log the GPU adapter/driver in use, to aid debugging GPU issues on runners.
-    # NOTE: Containerized steps must forward these explicitly.
-    QLIT_LOG_GPU_INFO: 1
-    # The log is written by native code directly to stderr,
+    # Some tests enable debug info to log the GPU adapter/driver in use, to aid debugging GPU issues on runners.
+    # This is written by native code directly to stderr,
     # which pytest's default fd-level capturing would swallow.
+    # NOTE: Containerized steps must forward this explicitly.
     PYTEST_ADDOPTS: --capture=sys
 
 jobs:
@@ -95,7 +94,6 @@ jobs:
                       apt-get install -y --no-install-recommends python3 python3-venv
                   run: |
                       set -e
-                      export QLIT_LOG_GPU_INFO="${{ env.QLIT_LOG_GPU_INFO }}"
                       export PYTEST_ADDOPTS="${{ env.PYTEST_ADDOPTS }}"
                       python3 -m venv .venv
                       source .venv/bin/activate
@@ -158,7 +156,7 @@ jobs:
               if: ${{ startsWith(matrix.platform.target, 'x86_64') }}
               run: |
                   set -e
-                  docker run --rm -e QLIT_LOG_GPU_INFO -e PYTEST_ADDOPTS -v ${{ github.workspace }}:/io -w /io alpine:latest sh -c '
+                  docker run --rm -e PYTEST_ADDOPTS -v ${{ github.workspace }}:/io -w /io alpine:latest sh -c '
                     # py3-packaging is a missing dependency of Alpine py3-virtualenv
                     apk add py3-pip py3-virtualenv py3-packaging
                     apk add mesa-utils
@@ -181,7 +179,6 @@ jobs:
                       apk add mesa-utils
                   run: |
                       set -e
-                      export QLIT_LOG_GPU_INFO="${{ env.QLIT_LOG_GPU_INFO }}"
                       export PYTEST_ADDOPTS="${{ env.PYTEST_ADDOPTS }}"
                       python3 -m virtualenv .venv
                       source .venv/bin/activate

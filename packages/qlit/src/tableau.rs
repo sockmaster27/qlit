@@ -67,6 +67,15 @@ impl ExtendedTableau {
         g.reset_zero();
         g
     }
+
+    /// The size of a tableau created by [`Self::zero`], in bytes.
+    pub fn memory_bytes(n: usize, capacity_log2: usize) -> u128 {
+        let columns = 2 * n as u128 + 1 + capacity_log2 as u128;
+        let tableau = column_block_length(n) as u128 * columns * size_of::<BitBlock>() as u128;
+        let output = size_of::<Complex<f64>>() as u128 * (1 << capacity_log2);
+        tableau + output
+    }
+
     #[cfg(test)]
     pub fn random(n: usize, capacity_log2: usize, rng: &mut impl Rng) -> Self {
         let c_cols = capacity_log2;
@@ -278,7 +287,7 @@ impl ExtendedTableau {
             None => (Complex::ZERO, vec![]),
             Some(row) => {
                 let r = self.stabilizer_matrix_entry_phase_part(row);
-                let mut signs = vec![];
+                let mut signs = Vec::with_capacity(contained_states);
                 for s in 0..contained_states {
                     signs.push(self.stabilizer_matrix_entry_sign_part(
                         s,

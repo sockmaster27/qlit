@@ -1,7 +1,7 @@
 use std::f64::consts::PI;
 
 use num_complex::Complex;
-use qlit::{BitString, Circuit, CircuitCreationError, Gate::*};
+use qlit::{BitString, Circuit, CircuitCreationError, Config, Gate::*, MaxThreads};
 
 const DELTA: f64 = 1e-6;
 const ABS_DELTA: f64 = 1e-12;
@@ -422,7 +422,7 @@ mod cpu {
     fn mismatched_qubit_number() {
         let circuit = Circuit::new(8, []).unwrap();
         let w = BitString::zero(9);
-        simulate_circuit(&w, &circuit);
+        simulate_circuit(&w, &circuit, &Config::default());
     }
 
     #[test]
@@ -432,7 +432,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 => Complex::ONE,
@@ -449,7 +449,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b1000_0000 => Complex::ONE,
@@ -466,7 +466,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b1000_0000 => Complex::I,
@@ -483,7 +483,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 => Complex::ONE / 2_f64.sqrt(),
@@ -501,7 +501,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b1000_0000 => Complex::ONE,
@@ -518,7 +518,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b1100_0000 => Complex::ONE / 2_f64.sqrt(),
@@ -560,7 +560,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b0100_0000 | 0b1100_0000 | 0b0011_0000 | 0b0111_0000
@@ -579,7 +579,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 => Complex::ONE,
@@ -596,7 +596,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 => Complex::ONE,
@@ -614,7 +614,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             // |+> is an eigenstate of Rx, so qubit 1 only picks up a phase
             let amplitude = 0.5_f64.sqrt();
@@ -639,7 +639,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let amplitude = 0.5_f64.sqrt();
             let (c0, s0) = ((theta / 2.0).cos(), (theta / 2.0).sin());
@@ -663,7 +663,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let amplitude = 0.5_f64.sqrt();
             let expected = match i {
@@ -689,7 +689,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b1100_0000 => Complex {
@@ -727,7 +727,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             // Rotations about the same axis add up
             let amplitude = 0.5_f64.sqrt();
@@ -758,7 +758,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b1100_0000 | 0b1010_0000 | 0b0110_0000 => {
@@ -777,7 +777,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b0100_0000 => Complex { re: 0.5, im: 0.0 },
@@ -816,7 +816,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b1101_0000 => Complex { re: 0.25, im: 0.25 },
@@ -877,7 +877,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 => Complex { re: 0.0, im: -0.5 },
@@ -903,7 +903,7 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let adjacent_pairs = (0..7).filter(|&q| w.get(q) && w.get(q + 1)).count();
             let expected = match adjacent_pairs % 2 {
@@ -935,7 +935,7 @@ mod cpu {
                 w.set(b);
             }
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             assert_almost_eq(result, expected, &w);
         }
@@ -963,7 +963,7 @@ mod cpu {
                 w.set(b);
             }
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             assert_almost_eq(result, expected, &w);
         }
@@ -977,13 +977,23 @@ mod cpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit(&w, &circuit);
+            let result = simulate_circuit(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b0100_0000 | 0b1100_0000 => Complex { re: 0.5, im: 0.0 },
                 0b1000_0000 => Complex { re: -0.5, im: 0.0 },
                 _ => Complex::ZERO,
             };
+            assert_almost_eq(result, expected, &w);
+        }
+    }
+
+    #[test]
+    fn config_does_not_affect_result() {
+        let (w, circuit) = many_paths_circuit();
+        let expected = qlit::simulate_circuit(&w, &circuit, &Config::default());
+        for config in configs() {
+            let result = simulate_circuit(&w, &circuit, &config);
             assert_almost_eq(result, expected, &w);
         }
     }
@@ -1000,7 +1010,7 @@ mod gpu {
     fn mismatched_qubit_number() {
         let circuit = Circuit::new(8, []).unwrap();
         let w = BitString::zero(9);
-        simulate_circuit_gpu(&w, &circuit);
+        simulate_circuit_gpu(&w, &circuit, &Config::default());
     }
 
     #[test]
@@ -1010,7 +1020,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 => Complex::ONE,
@@ -1027,7 +1037,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b1000_0000 => Complex::ONE,
@@ -1044,7 +1054,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b1000_0000 => Complex::I,
@@ -1061,7 +1071,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 => Complex::ONE / 2_f64.sqrt(),
@@ -1079,7 +1089,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b1000_0000 => Complex::ONE,
@@ -1096,7 +1106,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b1100_0000 => Complex::ONE / 2_f64.sqrt(),
@@ -1138,7 +1148,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b0100_0000 | 0b1100_0000 | 0b0011_0000 | 0b0111_0000
@@ -1157,7 +1167,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 => Complex::ONE,
@@ -1174,7 +1184,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 => Complex::ONE,
@@ -1192,7 +1202,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             // |+> is an eigenstate of Rx, so qubit 1 only picks up a phase
             let amplitude = 0.5_f64.sqrt();
@@ -1217,7 +1227,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let amplitude = 0.5_f64.sqrt();
             let (c0, s0) = ((theta / 2.0).cos(), (theta / 2.0).sin());
@@ -1241,7 +1251,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let amplitude = 0.5_f64.sqrt();
             let expected = match i {
@@ -1267,7 +1277,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b1100_0000 => Complex {
@@ -1305,7 +1315,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             // Rotations about the same axis add up
             let amplitude = 0.5_f64.sqrt();
@@ -1336,7 +1346,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b1100_0000 | 0b1010_0000 | 0b0110_0000 => {
@@ -1355,7 +1365,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b0100_0000 => Complex { re: 0.5, im: 0.0 },
@@ -1394,7 +1404,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b1101_0000 => Complex { re: 0.25, im: 0.25 },
@@ -1455,7 +1465,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 => Complex { re: 0.0, im: -0.5 },
@@ -1481,7 +1491,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let adjacent_pairs = (0..7).filter(|&q| w.get(q) && w.get(q + 1)).count();
             let expected = match adjacent_pairs % 2 {
@@ -1513,7 +1523,7 @@ mod gpu {
                 w.set(b);
             }
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             assert_almost_eq(result, expected, &w);
         }
@@ -1541,7 +1551,7 @@ mod gpu {
                 w.set(b);
             }
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             assert_almost_eq(result, expected, &w);
         }
@@ -1555,7 +1565,7 @@ mod gpu {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b0100_0000 | 0b1100_0000 => Complex { re: 0.5, im: 0.0 },
@@ -1581,7 +1591,7 @@ mod gpu {
             let bits = BitString::from_u8_ltr(i);
             let w: BitString = bits.iter().take(2).collect();
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             assert_almost_eq(result, expected, &w);
         }
@@ -1599,7 +1609,7 @@ mod gpu {
             let bits = BitString::from_u8_ltr(i);
             let w: BitString = bits.iter().take(1).collect();
 
-            let result = simulate_circuit_gpu(&w, &circuit);
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             assert_almost_eq(result, expected, &w);
         }
@@ -1633,11 +1643,21 @@ mod gpu {
                     w.set(b.try_into().unwrap());
                 }
 
-                let result = simulate_circuit_gpu(&w, &circuit);
+                let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
-                let expected = qlit::simulate_circuit(&w, &circuit);
+                let expected = qlit::simulate_circuit(&w, &circuit, &Config::default());
                 assert_almost_eq(result, expected, &w);
             }
+        }
+    }
+
+    #[test]
+    fn config_does_not_affect_result() {
+        let (w, circuit) = many_paths_circuit();
+        let expected = qlit::simulate_circuit(&w, &circuit, &Config::default());
+        for config in configs() {
+            let result = simulate_circuit_gpu(&w, &circuit, &config);
+            assert_almost_eq(result, expected, &w);
         }
     }
 }
@@ -1653,7 +1673,7 @@ mod hybrid {
     fn mismatched_qubit_number() {
         let circuit = Circuit::new(8, []).unwrap();
         let w = BitString::zero(9);
-        simulate_circuit_hybrid(&w, &circuit);
+        simulate_circuit_hybrid(&w, &circuit, &Config::default());
     }
 
     #[test]
@@ -1663,7 +1683,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 => Complex::ONE,
@@ -1680,7 +1700,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b1000_0000 => Complex::ONE,
@@ -1697,7 +1717,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b1000_0000 => Complex::I,
@@ -1714,7 +1734,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 => Complex::ONE / 2_f64.sqrt(),
@@ -1732,7 +1752,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b1000_0000 => Complex::ONE,
@@ -1749,7 +1769,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b1100_0000 => Complex::ONE / 2_f64.sqrt(),
@@ -1791,7 +1811,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b0100_0000 | 0b1100_0000 | 0b0011_0000 | 0b0111_0000
@@ -1810,7 +1830,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 => Complex::ONE,
@@ -1827,7 +1847,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 => Complex::ONE,
@@ -1845,7 +1865,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             // |+> is an eigenstate of Rx, so qubit 1 only picks up a phase
             let amplitude = 0.5_f64.sqrt();
@@ -1870,7 +1890,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let amplitude = 0.5_f64.sqrt();
             let (c0, s0) = ((theta / 2.0).cos(), (theta / 2.0).sin());
@@ -1894,7 +1914,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let amplitude = 0.5_f64.sqrt();
             let expected = match i {
@@ -1920,7 +1940,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b1100_0000 => Complex {
@@ -1958,7 +1978,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             // Rotations about the same axis add up
             let amplitude = 0.5_f64.sqrt();
@@ -1989,7 +2009,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b1100_0000 | 0b1010_0000 | 0b0110_0000 => {
@@ -2008,7 +2028,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b0100_0000 => Complex { re: 0.5, im: 0.0 },
@@ -2047,7 +2067,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b1101_0000 => Complex { re: 0.25, im: 0.25 },
@@ -2108,7 +2128,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 => Complex { re: 0.0, im: -0.5 },
@@ -2134,7 +2154,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let adjacent_pairs = (0..7).filter(|&q| w.get(q) && w.get(q + 1)).count();
             let expected = match adjacent_pairs % 2 {
@@ -2166,7 +2186,7 @@ mod hybrid {
                 w.set(b);
             }
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             assert_almost_eq(result, expected, &w);
         }
@@ -2194,7 +2214,7 @@ mod hybrid {
                 w.set(b);
             }
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             assert_almost_eq(result, expected, &w);
         }
@@ -2208,7 +2228,7 @@ mod hybrid {
         for i in 0b0000_0000..=0b1111_1111 {
             let w = BitString::from_u8_ltr(i);
 
-            let result = simulate_circuit_hybrid(&w, &circuit);
+            let result = simulate_circuit_hybrid(&w, &circuit, &Config::default());
 
             let expected = match i {
                 0b0000_0000 | 0b0100_0000 | 0b1100_0000 => Complex { re: 0.5, im: 0.0 },
@@ -2218,6 +2238,45 @@ mod hybrid {
             assert_almost_eq(result, expected, &w);
         }
     }
+
+    #[test]
+    fn config_does_not_affect_result() {
+        let (w, circuit) = many_paths_circuit();
+        let expected = qlit::simulate_circuit(&w, &circuit, &Config::default());
+        for config in configs() {
+            let result = simulate_circuit_hybrid(&w, &circuit, &config);
+            assert_almost_eq(result, expected, &w);
+        }
+    }
+}
+
+/// A circuit with enough non-Clifford gates for both the thread count and memory budget to matter.
+fn many_paths_circuit() -> (BitString, Circuit) {
+    let n = 10;
+    let layer = |i: u32| [H(i), T(i), Cnot(i, (i + 1) % n), H(i)];
+    let circuit = Circuit::new(n, (0..n).flat_map(layer)).unwrap();
+    (BitString::zero(n.try_into().unwrap()), circuit)
+}
+
+fn configs() -> Vec<Config> {
+    let mut configs = vec![];
+    for max_threads in [
+        MaxThreads::Auto,
+        MaxThreads::Count(1.try_into().unwrap()),
+        MaxThreads::Count(2.try_into().unwrap()),
+        MaxThreads::Count(1000.try_into().unwrap()),
+    ] {
+        for memory_budget in [0, 20_000, u64::MAX] {
+            configs.push(Config {
+                max_threads,
+                memory_budget,
+                ..Config::default()
+            });
+        }
+    }
+    // Also serves to show the GPU adapter/driver etc. in the CI logs.
+    configs[0].debug_info = true;
+    configs
 }
 
 /// Relative tolerance of [`DELTA`], with an absolute floor for expected values near zero.
