@@ -142,9 +142,18 @@ impl PyCircuit {
 struct PyConfig {
     /// The maximum number of CPU threads to run the simulation on, or `None` to determine it automatically.
     max_threads: Option<NonZeroUsize>,
-    /// The maximum total size of the stabilizer tableaus, in bytes.
-    memory_budget: u64,
-    /// Whether to panic if the only GPU adapter available is a software implementation running on the CPU.
+    /// An approximate upper bound to indicate how much memory the CPU simulator is allowed to allocate, in bytes.
+    /// This is shared between all CPU threads, and has no effect when simulating exclusively on the GPU.
+    /// Defaults to 1 GiB.
+    cpu_memory_budget: u64,
+    /// An approximate upper bound to indicate how much GPU memory the GPU simulator is allowed to allocate, in bytes.
+    /// With a dedicated GPU, this is an upper bound on both the GPU memory and the CPU memory used by the GPU simulator, each counted separately.
+    /// Defaults to 1 GiB.
+    gpu_memory_budget: u64,
+    /// Whether to panic if the only GPU adapter available is a software implementation
+    /// running on the CPU, rather than silently falling back to it.
+    ///
+    /// This functions on a best-effort basis, rejecting only drivers known to be software implementations.
     require_hardware_gpu: bool,
     /// Whether to write debug info to stderr.
     debug_info: bool,
@@ -155,19 +164,22 @@ impl PyConfig {
     #[pyo3(signature = (
         *,
         max_threads=None,
-        memory_budget=Config::default().memory_budget,
+        cpu_memory_budget=Config::default().cpu_memory_budget,
+        gpu_memory_budget=Config::default().gpu_memory_budget,
         require_hardware_gpu=false,
         debug_info=false,
     ))]
     fn new(
         max_threads: Option<NonZeroUsize>,
-        memory_budget: u64,
+        cpu_memory_budget: u64,
+        gpu_memory_budget: u64,
         require_hardware_gpu: bool,
         debug_info: bool,
     ) -> Self {
         PyConfig {
             max_threads,
-            memory_budget,
+            cpu_memory_budget,
+            gpu_memory_budget,
             require_hardware_gpu,
             debug_info,
         }
@@ -180,7 +192,8 @@ impl From<PyConfig> for Config {
                 .max_threads
                 .map(MaxThreads::Count)
                 .unwrap_or(MaxThreads::Auto),
-            memory_budget: config.memory_budget,
+            cpu_memory_budget: config.cpu_memory_budget,
+            gpu_memory_budget: config.gpu_memory_budget,
             require_hardware_gpu: config.require_hardware_gpu,
             debug_info: config.debug_info,
         }

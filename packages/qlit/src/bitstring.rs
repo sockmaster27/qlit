@@ -215,6 +215,11 @@ impl BitStringArray {
         }
     }
 
+    /// The number of bytes allocated for each string of the given length.
+    pub fn bytes_per_string(string_length: usize) -> u64 {
+        (string_length.div_ceil(BLOCK_SIZE) * size_of::<BitBlock>()) as u64
+    }
+
     #[cfg(test)]
     pub fn from_u8s_ltr(s: &[u8]) -> Self {
         Self {

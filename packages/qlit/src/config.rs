@@ -15,21 +15,20 @@ pub struct Config {
     /// The maximum number of CPU threads to run the simulation on.
     pub max_threads: MaxThreads,
 
-    /// The maximum total size of the stabilizer tableaus, in bytes.
-    /// Defaults to 256 MiB.
-    ///
-    /// Each thread taking part in the simulation has its own tableau, which all share this budget.
-    /// Other allocations, such as the basis states and coefficients of each branch
-    /// and any buffers on the GPU, are not included, so the total memory usage will be higher.
-    ///
-    /// This determines how many branches of the simulation are processed together in a batch,
-    /// so a larger budget allows for reusing more work between them.
-    ///
-    /// If the budget is too small for even the smallest possible batch, that batch size is used regardless.
-    pub memory_budget: u64,
+    /// An approximate upper bound to indicate how much memory the CPU simulator is allowed to allocate, in bytes.
+    /// This is shared between all CPU threads, and has no effect when simulating exclusively on the GPU.
+    /// Defaults to 1 GiB.
+    pub cpu_memory_budget: u64,
+
+    /// An approximate upper bound to indicate how much GPU memory the GPU simulator is allowed to allocate, in bytes.
+    /// With a dedicated GPU, this is an upper bound on both the GPU memory and the CPU memory used by the GPU simulator, each counted separately.
+    /// Defaults to 1 GiB.
+    pub gpu_memory_budget: u64,
 
     /// Whether to panic if the only GPU adapter available is a software implementation
     /// running on the CPU (e.g. llvmpipe or WARP), rather than silently falling back to it.
+    ///
+    /// This functions on a best-effort basis, rejecting only drivers known to be software implementations.
     pub require_hardware_gpu: bool,
 
     /// Whether to write debug info to stderr,
@@ -40,7 +39,8 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             max_threads: MaxThreads::default(),
-            memory_budget: 256 << 20,
+            cpu_memory_budget: 1 << 30,
+            gpu_memory_budget: 1 << 30,
             require_hardware_gpu: false,
             debug_info: false,
         }

@@ -532,17 +532,21 @@ impl GpuContext {
         }
     }
 
-    /// The log2 (rounded down) of the largest batch size supported by the device.
-    pub fn max_batch_size_log2(&self, n: u32) -> usize {
+    /// The log2 (rounded down) of the largest batch size supported by the device,
+    /// which fits within `memory_budget` bytes of GPU memory.
+    pub fn max_batch_size_log2(&self, n: u32, memory_budget: u64) -> usize {
         let limits = self.device.limits();
         let max_buffer_size = min(
             limits.max_buffer_size,
             limits.max_storage_buffer_binding_size,
         );
-        let w_size = u64::from(n.div_ceil(BLOCK_SIZE)) * BLOCK_SIZE_BYTES;
         let max_states = min(
-            max_buffer_size / max(w_size, COMPLEX_SIZE),
+            max_buffer_size / max(w_size(n), COMPLEX_SIZE),
             u64::from(limits.max_compute_workgroups_per_dimension) * u64::from(WORKGROUP_SIZE),
+        );
+        let max_states = min(
+            max_states,
+            GpuSimulator::max_states_in_gpu_memory(n, memory_budget),
         );
         // The number of states must fit in a u32.
         min(max(max_states, 1).ilog2(), 31) as usize
@@ -581,6 +585,29 @@ pub struct GpuSimulator<'a> {
     compute_output_bind_group: wgpu::BindGroup,
 }
 impl<'a> GpuSimulator<'a> {
+    /// The largest number of states for which the buffers in GPU memory fit within `budget` bytes.
+    ///
+    /// The simulator's allocations in CPU memory roughly mirror a subset of these buffers,
+    /// so `budget` serves as an approximate upper bound on those as well.
+    ///
+    /// This leaves out the buffers describing the circuit, since those depend on how it's planned,
+    /// as well as short-lived staging buffers.
+    fn max_states_in_gpu_memory(n: u32, budget: u64) -> u64 {
+        // The number of states must fit in a u32, which bounds the number of c columns.
+        let tableau_buf = u64::from(tableau_block_length(n, u32::BITS)) * BLOCK_SIZE_BYTES;
+        let pivots_buf = U32_SIZE * u64::from(n);
+        let h_row_buf = u64::from(h_row_length(n)) * U32_SIZE;
+        let w_target_buf = w_size(n);
+        let fixed = tableau_buf + pivots_buf + h_row_buf + w_target_buf;
+
+        let ws_buf = w_size(n);
+        let w_coeffs_buf = COMPLEX_SIZE;
+        let output_buf = COMPLEX_SIZE;
+        let per_state = ws_buf + w_coeffs_buf + output_buf;
+
+        budget.saturating_sub(fixed) / per_state
+    }
+
     pub fn new(gpu: &'static GpuContext, circuit: &'a CircuitPlanned, w: &BitString) -> Self {
         let n: u32 = circuit.qubits();
         let batch_size_log2 = circuit.fork_gates();
@@ -617,7 +644,7 @@ impl<'a> GpuSimulator<'a> {
         });
         let ws_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ws"),
-            size: u64::from(n.div_ceil(BLOCK_SIZE)) * max_batches_u64 * BLOCK_SIZE_BYTES,
+            size: w_size(n) * max_batches_u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1299,6 +1326,11 @@ fn upload(gpu: &GpuContext, encoder: &mut wgpu::CommandEncoder, dst: &wgpu::Buff
 /// Convert a qubit index to usize.
 fn index(a: u32) -> usize {
     a.try_into().expect(INDEX_TOO_LARGE)
+}
+
+/// Get the size of a single basis state in GPU memory, in bytes.
+fn w_size(n: u32) -> u64 {
+    u64::from(n.div_ceil(BLOCK_SIZE)) * BLOCK_SIZE_BYTES
 }
 
 /// Get the length of `HRow` in the shader, in u32s.

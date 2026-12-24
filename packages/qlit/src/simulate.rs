@@ -1,5 +1,5 @@
 use std::{
-    cmp::min,
+    cmp::{max, min},
     f64::consts::SQRT_2,
     sync::{
         Mutex,
@@ -51,7 +51,7 @@ pub fn simulate_circuit(w: &BitString, circuit: &Circuit, config: &Config) -> Co
         .try_into()
         .unwrap_or(usize::MAX);
     let max_batch_size_log2 =
-        ExtendedTableau::max_capacity_log2(w_len, config.memory_budget / threads as u64);
+        max_batch_size_log2_cpu(threads as u64 * run_cpu_bytes_per_state(w_len), config);
     // Hint that there should be at least one batch per thread.
     let circuit_planned = plan(&circuit_decomposed, threads_log2, max_batch_size_log2);
     if config.debug_info {
@@ -112,10 +112,7 @@ pub fn simulate_circuit_gpu(w: &BitString, circuit: &Circuit, config: &Config) -
     );
 
     let gpu = get_gpu(config);
-    let max_batch_size_log2 = min(
-        ExtendedTableau::max_capacity_log2(w_len, config.memory_budget),
-        gpu.max_batch_size_log2(n),
-    );
+    let max_batch_size_log2 = gpu.max_batch_size_log2(n, config.gpu_memory_budget);
     let circuit_planned = plan(&circuit_decomposed, 0, max_batch_size_log2);
     if config.debug_info {
         log_debug_info(format_args!(
@@ -172,9 +169,8 @@ pub fn simulate_circuit_hybrid(w: &BitString, circuit: &Circuit, config: &Config
         .unwrap_or(usize::MAX);
 
     let max_batch_size_log2 = min(
-        // One tableau per CPU thread, and one for the GPU simulator.
-        ExtendedTableau::max_capacity_log2(w_len, config.memory_budget / (threads as u64 + 1)),
-        gpu.max_batch_size_log2(n),
+        max_batch_size_log2_cpu(threads as u64 * run_cpu_bytes_per_state(w_len), config),
+        gpu.max_batch_size_log2(n, config.gpu_memory_budget),
     );
     // Hint that there should be at least one batch per thread.
     let circuit_planned = plan(&circuit_decomposed, threads_log2, max_batch_size_log2);
@@ -238,6 +234,27 @@ fn pool_threads(max_threads: MaxThreads, reserved: usize) -> usize {
         MaxThreads::Auto => available,
         MaxThreads::Count(count) => min(count.get().saturating_sub(reserved), available),
     }
+}
+
+/// The log2 (rounded down) of the largest batch size that fits within the CPU memory budget,
+/// where `bytes_per_state` is the combined usage of all CPU threads.
+/// Returns 0 if there is none, and `usize::MAX` if `bytes_per_state` is 0, i.e. if there are no CPU threads.
+///
+/// Only allocations proportional to the batch size are considered, as the rest are negligible.
+fn max_batch_size_log2_cpu(bytes_per_state: u64, config: &Config) -> usize {
+    // Allocations can't exceed isize::MAX, which matters on 32-bit platforms.
+    let budget = min(config.cpu_memory_budget, isize::MAX as u64);
+    match budget.checked_div(bytes_per_state) {
+        Some(max_states) => max(max_states, 1).ilog2() as usize,
+        None => usize::MAX,
+    }
+}
+
+/// The number of bytes allocated for each state in the batch by [`run_cpu`].
+fn run_cpu_bytes_per_state(n: usize) -> u64 {
+    let xs = BitStringArray::bytes_per_string(n);
+    let x_coeffs = size_of::<Complex<f64>>() as u64;
+    xs + x_coeffs + ExtendedTableau::bytes_per_state()
 }
 
 fn run_cpu(w: &BitString, circuit: &CircuitPlanned, path: &[bool]) -> Complex<f64> {
@@ -449,6 +466,20 @@ fn xor_pairs(len: usize, c: usize) -> impl Iterator<Item = (usize, usize)> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_max_batch_size_log2_cpu() {
+        // 2 bytes for the basis state, and 16 for each of the 2 coefficients.
+        assert_eq!(run_cpu_bytes_per_state(10), 34);
+        for (cpu_memory_budget, expected) in [(0, 0), (34 * 1024 - 1, 9), (34 * 1024, 10)] {
+            let config = Config {
+                cpu_memory_budget,
+                ..Config::default()
+            };
+            assert_eq!(max_batch_size_log2_cpu(34, &config), expected);
+            assert_eq!(max_batch_size_log2_cpu(0, &config), usize::MAX);
+        }
+    }
 
     #[test]
     fn test_pool_threads() {

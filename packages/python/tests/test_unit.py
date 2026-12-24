@@ -99,7 +99,9 @@ class TestConfig:
         with pytest.raises(ValueError):
             Config(max_threads=0)
         with pytest.raises(OverflowError):
-            Config(memory_budget=-1)
+            Config(cpu_memory_budget=-1)
+        with pytest.raises(OverflowError):
+            Config(gpu_memory_budget=-1)
 
     def assert_no_effect_on_result(self, simulate):
         circuit = Circuit.random(10, 100, 10, 1234)
@@ -107,7 +109,8 @@ class TestConfig:
         expected = simulate(w, circuit)
         for config in [
             Config(max_threads=1),
-            Config(max_threads=2, memory_budget=0),
+            Config(max_threads=2, cpu_memory_budget=0),
+            Config(gpu_memory_budget=0),
             # Also serves to show the GPU adapter/driver etc. in the CI logs.
             Config(debug_info=True),
         ]:

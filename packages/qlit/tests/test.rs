@@ -2250,7 +2250,7 @@ mod hybrid {
     }
 }
 
-/// A circuit with enough non-Clifford gates for both the thread count and memory budget to matter.
+/// A circuit with enough non-Clifford gates for both the thread count and memory budgets to matter.
 fn many_paths_circuit() -> (BitString, Circuit) {
     let n = 10;
     let layer = |i: u32| [H(i), T(i), Cnot(i, (i + 1) % n), H(i)];
@@ -2266,10 +2266,16 @@ fn configs() -> Vec<Config> {
         MaxThreads::Count(2.try_into().unwrap()),
         MaxThreads::Count(1000.try_into().unwrap()),
     ] {
-        for memory_budget in [0, 20_000, u64::MAX] {
+        for (cpu_memory_budget, gpu_memory_budget) in [
+            (0, u64::MAX),
+            (u64::MAX, 0),
+            (20_000, 20_000),
+            (u64::MAX, u64::MAX),
+        ] {
             configs.push(Config {
                 max_threads,
-                memory_budget,
+                cpu_memory_budget,
+                gpu_memory_budget,
                 ..Config::default()
             });
         }
