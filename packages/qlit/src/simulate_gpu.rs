@@ -42,7 +42,7 @@ fn get_or_init_gpu() -> &'static GpuContext {
 ///
 /// # Panics
 /// If `config.require_hardware_gpu` is set, and only a software GPU adapter is available.
-pub fn get_gpu(config: &Config) -> &'static GpuContext {
+fn get_gpu(config: &Config) -> &'static GpuContext {
     let gpu = get_or_init_gpu();
     let info = &gpu.adapter_info;
     if config.debug_info {
@@ -59,7 +59,7 @@ pub fn get_gpu(config: &Config) -> &'static GpuContext {
 /// The global GPU context.
 /// Includes the initialized device, compiled shaders, etc.
 static GPU_CONTEXT: OnceLock<GpuContext> = OnceLock::new();
-pub struct GpuContext {
+struct GpuContext {
     adapter_info: wgpu::AdapterInfo,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -531,28 +531,6 @@ impl GpuContext {
             compute_output_pipeline,
         }
     }
-
-    /// The log2 (rounded down) of the largest batch size supported by the device,
-    /// which fits within `memory_budget` bytes of GPU memory.
-    pub fn max_batch_size_log2(&self, n: u32, memory_budget: u64) -> usize {
-        let limits = self.device.limits();
-        let max_buffer_size = min(
-            limits.max_buffer_size,
-            limits.max_storage_buffer_binding_size,
-        );
-        let max_states = min(
-            max_buffer_size / max(w_size(n), COMPLEX_SIZE),
-            u64::from(limits.max_compute_workgroups_per_dimension) * u64::from(WORKGROUP_SIZE),
-        );
-        let max_states = min(
-            max_states,
-            GpuSimulator::max_states_in_gpu_memory(n, memory_budget),
-        );
-        // The number of states must fit in a u32.
-        min(max(max_states, 1).ilog2(), 31)
-            .try_into()
-            .expect("max_batch_size_log2 does not fit into usize")
-    }
 }
 
 pub struct GpuSimulator<'a> {
@@ -587,6 +565,28 @@ pub struct GpuSimulator<'a> {
     compute_output_bind_group: wgpu::BindGroup,
 }
 impl<'a> GpuSimulator<'a> {
+    /// The log2 (rounded down) of the largest batch size supported by the GPU,
+    /// which fits within `config.gpu_memory_budget`.
+    pub fn max_batch_size_log2(n: u32, config: &Config) -> usize {
+        let limits = get_or_init_gpu().device.limits();
+        let max_buffer_size = min(
+            limits.max_buffer_size,
+            limits.max_storage_buffer_binding_size,
+        );
+        let max_states = min(
+            max_buffer_size / max(w_size(n), COMPLEX_SIZE),
+            u64::from(limits.max_compute_workgroups_per_dimension) * u64::from(WORKGROUP_SIZE),
+        );
+        let max_states = min(
+            max_states,
+            Self::max_states_in_gpu_memory(n, config.gpu_memory_budget),
+        );
+        // The number of states must fit in a u32.
+        min(max(max_states, 1).ilog2(), 31)
+            .try_into()
+            .expect("max_batch_size_log2 does not fit into usize")
+    }
+
     /// The largest number of states for which the buffers in GPU memory fit within `budget` bytes.
     ///
     /// The simulator's allocations in CPU memory roughly mirror a subset of these buffers,
@@ -610,7 +610,12 @@ impl<'a> GpuSimulator<'a> {
         budget.saturating_sub(fixed) / per_state
     }
 
-    pub fn new(gpu: &'static GpuContext, circuit: &'a CircuitPlanned, w: &BitString) -> Self {
+    /// Create a new simulator running on the global GPU context, checked and logged according to `config`.
+    ///
+    /// # Panics
+    /// If `config.require_hardware_gpu` is set, and only a software GPU adapter is available.
+    pub fn new(circuit: &'a CircuitPlanned, w: &BitString, config: &Config) -> Self {
+        let gpu = get_gpu(config);
         let n: u32 = circuit.qubits();
         let batch_size_log2 = circuit.fork_gates();
         let path_length: u32 = circuit

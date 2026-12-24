@@ -11,7 +11,7 @@ use std::{
 use num_complex::Complex;
 
 #[cfg(feature = "gpu")]
-use crate::simulate_gpu::{GpuSimulator, get_gpu};
+use crate::simulate_gpu::GpuSimulator;
 
 use crate::{
     Circuit,
@@ -111,8 +111,7 @@ pub fn simulate_circuit_gpu(w: &BitString, circuit: &Circuit, config: &Config) -
         "Basis state with length {w_len} does not match circuit with {n} qubits"
     );
 
-    let gpu = get_gpu(config);
-    let max_batch_size_log2 = gpu.max_batch_size_log2(n, config.gpu_memory_budget);
+    let max_batch_size_log2 = GpuSimulator::max_batch_size_log2(n, config);
     let circuit_planned = plan(&circuit_decomposed, 0, max_batch_size_log2);
     if config.debug_info {
         log_debug_info(format_args!(
@@ -125,7 +124,7 @@ pub fn simulate_circuit_gpu(w: &BitString, circuit: &Circuit, config: &Config) -
 
     let mut path = vec![false; path_len];
     let mut w_coeff = Complex::ZERO;
-    let mut g = GpuSimulator::new(gpu, &circuit_planned, w);
+    let mut g = GpuSimulator::new(&circuit_planned, w, config);
     let mut done = false;
     while !done {
         w_coeff += g.run(&path);
@@ -155,8 +154,6 @@ pub fn simulate_circuit_hybrid(w: &BitString, circuit: &Circuit, config: &Config
         "Basis state with length {w_len} does not match circuit with {n} qubits"
     );
 
-    let gpu = get_gpu(config);
-
     // The calling thread drives the GPU, and so counts towards the maximum too.
     let threads = min(
         pool_threads(config.max_threads, 1),
@@ -170,7 +167,7 @@ pub fn simulate_circuit_hybrid(w: &BitString, circuit: &Circuit, config: &Config
 
     let max_batch_size_log2 = min(
         max_batch_size_log2_cpu(threads * run_cpu_bytes_per_state(w_len), config),
-        gpu.max_batch_size_log2(n, config.gpu_memory_budget),
+        GpuSimulator::max_batch_size_log2(n, config),
     );
     // Hint that there should be at least one batch per thread.
     let circuit_planned = plan(&circuit_decomposed, threads_log2, max_batch_size_log2);
@@ -183,7 +180,7 @@ pub fn simulate_circuit_hybrid(w: &BitString, circuit: &Circuit, config: &Config
     }
     let path_len = circuit_planned.sequential_gates();
 
-    let mut gpu_sim = GpuSimulator::new(gpu, &circuit_planned, w);
+    let mut gpu_sim = GpuSimulator::new(&circuit_planned, w, config);
 
     let mut w_coeff_local = Complex::<f64>::ZERO;
     let next_path = Mutex::new(vec![false; path_len]);
