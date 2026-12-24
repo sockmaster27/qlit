@@ -51,7 +51,7 @@ pub fn simulate_circuit(w: &BitString, circuit: &Circuit, config: &Config) -> Co
         .try_into()
         .unwrap_or(usize::MAX);
     let max_batch_size_log2 =
-        max_batch_size_log2_cpu(threads as u64 * run_cpu_bytes_per_state(w_len), config);
+        max_batch_size_log2_cpu(threads * run_cpu_bytes_per_state(w_len), config);
     // Hint that there should be at least one batch per thread.
     let circuit_planned = plan(&circuit_decomposed, threads_log2, max_batch_size_log2);
     if config.debug_info {
@@ -169,7 +169,7 @@ pub fn simulate_circuit_hybrid(w: &BitString, circuit: &Circuit, config: &Config
         .unwrap_or(usize::MAX);
 
     let max_batch_size_log2 = min(
-        max_batch_size_log2_cpu(threads as u64 * run_cpu_bytes_per_state(w_len), config),
+        max_batch_size_log2_cpu(threads * run_cpu_bytes_per_state(w_len), config),
         gpu.max_batch_size_log2(n, config.gpu_memory_budget),
     );
     // Hint that there should be at least one batch per thread.
@@ -241,19 +241,25 @@ fn pool_threads(max_threads: MaxThreads, reserved: usize) -> usize {
 /// Returns 0 if there is none, and `usize::MAX` if `bytes_per_state` is 0, i.e. if there are no CPU threads.
 ///
 /// Only allocations proportional to the batch size are considered, as the rest are negligible.
-fn max_batch_size_log2_cpu(bytes_per_state: u64, config: &Config) -> usize {
+fn max_batch_size_log2_cpu(bytes_per_state: usize, config: &Config) -> usize {
     // Allocations can't exceed isize::MAX, which matters on 32-bit platforms.
-    let budget = min(config.cpu_memory_budget, isize::MAX as u64);
+    let budget = min(
+        config.cpu_memory_budget.try_into().unwrap_or(usize::MAX),
+        isize::MAX.unsigned_abs(),
+    );
     match budget.checked_div(bytes_per_state) {
-        Some(max_states) => max(max_states, 1).ilog2() as usize,
+        Some(max_states) => max(max_states, 1)
+            .ilog2()
+            .try_into()
+            .expect("max_batch_size_log2 does not fit into usize"),
         None => usize::MAX,
     }
 }
 
 /// The number of bytes allocated for each state in the batch by [`run_cpu`].
-fn run_cpu_bytes_per_state(n: usize) -> u64 {
+fn run_cpu_bytes_per_state(n: usize) -> usize {
     let xs = BitStringArray::bytes_per_string(n);
-    let x_coeffs = size_of::<Complex<f64>>() as u64;
+    let x_coeffs = size_of::<Complex<f64>>();
     xs + x_coeffs + ExtendedTableau::bytes_per_state()
 }
 

@@ -549,7 +549,9 @@ impl GpuContext {
             GpuSimulator::max_states_in_gpu_memory(n, memory_budget),
         );
         // The number of states must fit in a u32.
-        min(max(max_states, 1).ilog2(), 31) as usize
+        min(max(max_states, 1).ilog2(), 31)
+            .try_into()
+            .expect("max_batch_size_log2 does not fit into usize")
     }
 }
 

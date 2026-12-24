@@ -70,8 +70,8 @@ impl ExtendedTableau {
 
     /// The number of bytes allocated for each state that the tableau has capacity for.
     /// This leaves out the tableau itself, whose size is negligible in comparison.
-    pub fn bytes_per_state() -> u64 {
-        size_of::<Complex<f64>>() as u64
+    pub fn bytes_per_state() -> usize {
+        size_of::<Complex<f64>>()
     }
 
     #[cfg(test)]
