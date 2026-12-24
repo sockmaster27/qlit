@@ -178,7 +178,8 @@ impl From<PyConfig> for Config {
         Config {
             max_threads: config
                 .max_threads
-                .map_or(MaxThreads::Auto, MaxThreads::Count),
+                .map(MaxThreads::Count)
+                .unwrap_or(MaxThreads::Auto),
             memory_budget: config.memory_budget,
             require_hardware_gpu: config.require_hardware_gpu,
             debug_info: config.debug_info,
