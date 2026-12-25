@@ -1399,8 +1399,9 @@ where
 
 /// Encode the parameters of a piz gate as the WGSL struct `PizParams`.
 fn encode_piz_params(ci: Complex<f64>, cz: Complex<f64>, a: u32, c: u32) -> Vec<u8> {
-    let mut bytes = encode_complex([ci, Complex::ZERO, cz, Complex::ZERO]);
-    bytes.extend(encode_u32s(&[a, c]));
+    // The zeros are padding, as ci and cz are aligned to 16 bytes.
+    let mut bytes = encode_u32s(&[a, c, 0, 0]);
+    bytes.extend(encode_complex([ci, Complex::ZERO, cz, Complex::ZERO]));
     bytes
 }
 

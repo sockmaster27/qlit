@@ -116,11 +116,11 @@ fn apply_gates(
 // The parameters of a single piz gate.
 // The explicit alignments are required for nesting structs in the uniform address space.
 struct PizParams {
-    @align(16) ci: Complex,
-    @align(16) cz: Complex,
-    @align(16) qubit: u32,
+    qubit: u32,
     // Only used by dedup_apply_piz_gate.
     c: u32,
+    @align(16) ci: Complex,
+    @align(16) cz: Complex,
 }
 // Shared between the piz gate compute shaders.
 @group(1) @binding(0) var<uniform> piz: PizParams;
