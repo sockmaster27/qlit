@@ -112,6 +112,14 @@ pub fn msb_index<B: BitBlock>(block: B) -> usize {
         .expect("msb_index does not fit into usize")
 }
 
+/// Write a line of debug info to stderr.
+pub fn log_debug_info(info: std::fmt::Arguments) {
+    // Write to stderr directly rather than via `eprintln!`,
+    // so that the test harness doesn't capture it.
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "qlit: {info}");
+}
+
 #[cfg(test)]
 mod test {
     use super::*;

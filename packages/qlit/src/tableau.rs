@@ -67,6 +67,13 @@ impl ExtendedTableau {
         g.reset_zero();
         g
     }
+
+    /// The number of bytes allocated for each state that the tableau has capacity for.
+    /// This leaves out the tableau itself, whose size is negligible in comparison.
+    pub fn bytes_per_state() -> usize {
+        size_of::<Complex<f64>>()
+    }
+
     #[cfg(test)]
     pub fn random(n: usize, capacity_log2: usize, rng: &mut impl Rng) -> Self {
         let c_cols = capacity_log2;

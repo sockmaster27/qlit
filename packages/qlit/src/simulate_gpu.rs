@@ -1,5 +1,5 @@
 use std::{
-    cmp::max,
+    cmp::{max, min},
     mem,
     sync::{
         Arc, OnceLock,
@@ -13,9 +13,10 @@ use wgpu::util::DeviceExt;
 
 use crate::{
     BitString,
+    config::Config,
     plan::{CircuitPlanned, GatePlanned},
     tableau::ExtendedTableau,
-    utils::{INDEX_TOO_LARGE, N_TOO_LARGE},
+    utils::{INDEX_TOO_LARGE, N_TOO_LARGE, log_debug_info},
 };
 
 type BitBlock = u32;
@@ -25,22 +26,67 @@ const BLOCK_SIZE: u32 = (BLOCK_SIZE_BYTES * 8) as u32;
 const WORKGROUP_SIZE: u32 = 64;
 const U32_SIZE: u64 = size_of::<u32>() as u64;
 const COMPLEX_SIZE: u64 = 2 * size_of::<f32>() as u64;
+/// The largest number of storage buffers used by any one pipeline, which is that of `apply_gates`.
+const MAX_STORAGE_BUFFERS: u32 = 7;
 
 /// Initialize the global GPU context.
 ///
 /// This will happen automatically the first time it's needed,
 /// but this can be called to pre-empt that work at a more appropriate time.
 pub fn initialize_gpu() {
-    get_gpu();
+    get_or_init_gpu();
 }
-fn get_gpu() -> &'static GpuContext {
+fn get_or_init_gpu() -> &'static GpuContext {
     GPU_CONTEXT.get_or_init(|| pollster::block_on(GpuContext::new()))
+}
+
+/// Get the global GPU context, checked and logged according to `config`.
+///
+/// # Panics
+/// If `config.require_hardware_gpu` is set, and only a software GPU adapter is available.
+fn get_gpu(config: &Config) -> &'static GpuContext {
+    let gpu = get_or_init_gpu();
+    let info = &gpu.adapter_info;
+    if config.debug_info {
+        log_debug_info(format_args!("{info:?}"));
+    }
+    assert!(
+        !config.require_hardware_gpu || info.device_type != wgpu::DeviceType::Cpu,
+        "A hardware GPU is required, but only a software adapter is available: {}",
+        info.name
+    );
+    gpu
+}
+
+/// Whether the adapter is capable of running the simulator's shaders.
+///
+/// This has to be checked explicitly, as [`wgpu::Instance::request_adapter`] may prefer
+/// an old GPU without support for compute shaders over a working software adapter.
+fn is_supported(adapter: &wgpu::Adapter) -> bool {
+    adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        && adapter.limits().max_storage_buffers_per_shader_stage >= MAX_STORAGE_BUFFERS
+}
+
+/// The order in which to prefer adapters, lowest first.
+/// This is the same as that of [`wgpu::PowerPreference::HighPerformance`].
+fn device_type_order(device_type: wgpu::DeviceType) -> u8 {
+    match device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::Other => 2,
+        wgpu::DeviceType::VirtualGpu => 3,
+        wgpu::DeviceType::Cpu => 4,
+    }
 }
 
 /// The global GPU context.
 /// Includes the initialized device, compiled shaders, etc.
 static GPU_CONTEXT: OnceLock<GpuContext> = OnceLock::new();
 struct GpuContext {
+    adapter_info: wgpu::AdapterInfo,
     device: wgpu::Device,
     queue: wgpu::Queue,
 
@@ -61,13 +107,13 @@ struct GpuContext {
 impl GpuContext {
     async fn new() -> GpuContext {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = instance.request_adapter(&Default::default()).await.unwrap();
-        if std::env::var_os("QLIT_LOG_GPU_INFO").is_some() {
-            // Write to stderr directly rather than via `eprintln!`,
-            // so that the test harness doesn't capture it.
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "qlit: {:?}", adapter.get_info());
-        }
+        let adapter = instance
+            .enumerate_adapters(wgpu::Backends::all())
+            .await
+            .into_iter()
+            .filter(is_supported)
+            .min_by_key(|adapter| device_type_order(adapter.get_info().device_type))
+            .expect("No supported GPU adapter found");
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: None,
@@ -490,6 +536,7 @@ impl GpuContext {
             });
 
         GpuContext {
+            adapter_info: adapter.get_info(),
             device,
             queue,
 
@@ -542,9 +589,57 @@ pub struct GpuSimulator<'a> {
     compute_output_bind_group: wgpu::BindGroup,
 }
 impl<'a> GpuSimulator<'a> {
-    pub fn new(circuit: &'a CircuitPlanned, w: &BitString) -> Self {
-        let gpu = get_gpu();
+    /// The log2 (rounded down) of the largest batch size supported by the GPU,
+    /// which fits within `config.gpu_memory_budget`.
+    pub fn max_batch_size_log2(n: u32, config: &Config) -> usize {
+        let limits = get_or_init_gpu().device.limits();
+        let max_buffer_size = min(
+            limits.max_buffer_size,
+            limits.max_storage_buffer_binding_size,
+        );
+        let max_states = min(
+            max_buffer_size / max(w_size(n), COMPLEX_SIZE),
+            u64::from(limits.max_compute_workgroups_per_dimension) * u64::from(WORKGROUP_SIZE),
+        );
+        let max_states = min(
+            max_states,
+            Self::max_states_in_gpu_memory(n, config.gpu_memory_budget),
+        );
+        // The number of states must fit in a u32.
+        min(max(max_states, 1).ilog2(), 31)
+            .try_into()
+            .expect("max_batch_size_log2 does not fit into usize")
+    }
 
+    /// The largest number of states for which the buffers in GPU memory fit within `budget` bytes.
+    ///
+    /// The simulator's allocations in CPU memory roughly mirror a subset of these buffers,
+    /// so `budget` serves as an approximate upper bound on those as well.
+    ///
+    /// This leaves out the buffers describing the circuit, since those depend on how it's planned,
+    /// as well as short-lived staging buffers.
+    fn max_states_in_gpu_memory(n: u32, budget: u64) -> u64 {
+        // The number of states must fit in a u32, which bounds the number of c columns.
+        let tableau_buf = u64::from(tableau_block_length(n, u32::BITS)) * BLOCK_SIZE_BYTES;
+        let pivots_buf = U32_SIZE * u64::from(n);
+        let h_row_buf = u64::from(h_row_length(n)) * U32_SIZE;
+        let w_target_buf = w_size(n);
+        let fixed = tableau_buf + pivots_buf + h_row_buf + w_target_buf;
+
+        let ws_buf = w_size(n);
+        let w_coeffs_buf = COMPLEX_SIZE;
+        let output_buf = COMPLEX_SIZE;
+        let per_state = ws_buf + w_coeffs_buf + output_buf;
+
+        budget.saturating_sub(fixed) / per_state
+    }
+
+    /// Create a new simulator running on the global GPU context, checked and logged according to `config`.
+    ///
+    /// # Panics
+    /// If `config.require_hardware_gpu` is set, and only a software GPU adapter is available.
+    pub fn new(circuit: &'a CircuitPlanned, w: &BitString, config: &Config) -> Self {
+        let gpu = get_gpu(config);
         let n: u32 = circuit.qubits();
         let batch_size_log2 = circuit.fork_gates();
         let path_length: u32 = circuit
@@ -580,7 +675,7 @@ impl<'a> GpuSimulator<'a> {
         });
         let ws_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ws"),
-            size: u64::from(n.div_ceil(BLOCK_SIZE)) * max_batches_u64 * BLOCK_SIZE_BYTES,
+            size: w_size(n) * max_batches_u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1262,6 +1357,11 @@ fn upload(gpu: &GpuContext, encoder: &mut wgpu::CommandEncoder, dst: &wgpu::Buff
 /// Convert a qubit index to usize.
 fn index(a: u32) -> usize {
     a.try_into().expect(INDEX_TOO_LARGE)
+}
+
+/// Get the size of a single basis state in GPU memory, in bytes.
+fn w_size(n: u32) -> u64 {
+    u64::from(n.div_ceil(BLOCK_SIZE)) * BLOCK_SIZE_BYTES
 }
 
 /// Get the length of `HRow` in the shader, in u32s.

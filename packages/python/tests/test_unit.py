@@ -4,6 +4,7 @@ from math import cos, inf, nan, pi, sin, sqrt
 import pytest
 from qlit import (
     Circuit,
+    Config,
     Gate,
     simulate_circuit,
     simulate_circuit_gpu,
@@ -91,6 +92,40 @@ class TestCircuit:
             Circuit(8, [Gate.U(0.0, 0.0, -inf, 4)])
         with pytest.raises(ValueError):
             Circuit(8, [Gate.H(0), Gate.Rz(1.0, 0), Gate.Rx(nan, 0)])
+
+
+class TestConfig:
+    def test_invalid(self):
+        with pytest.raises(ValueError):
+            Config(max_threads=0)
+        with pytest.raises(OverflowError):
+            Config(cpu_memory_budget=-1)
+        with pytest.raises(OverflowError):
+            Config(gpu_memory_budget=-1)
+
+    def assert_no_effect_on_result(self, simulate):
+        circuit = Circuit.random(10, 100, 10, 1234)
+        w = "0" * 10
+        expected = simulate(w, circuit)
+        for config in [
+            Config(max_threads=1),
+            Config(max_threads=2, cpu_memory_budget=0),
+            Config(gpu_memory_budget=0),
+            # Also serves to show the GPU adapter/driver etc. in the CI logs.
+            Config(debug_info=True),
+        ]:
+            assert simulate(w, circuit, config) == pytest.approx(expected, rel=DELTA, abs=DELTA)
+
+    def test_cpu(self):
+        self.assert_no_effect_on_result(simulate_circuit)
+
+    @pytest.mark.gpu
+    def test_gpu(self):
+        self.assert_no_effect_on_result(simulate_circuit_gpu)
+
+    @pytest.mark.gpu
+    def test_hybrid(self):
+        self.assert_no_effect_on_result(simulate_circuit_hybrid)
 
 
 class TestCpu:

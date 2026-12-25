@@ -1,5 +1,6 @@
 mod bitstring;
 mod circuit;
+mod config;
 mod decompose;
 mod plan;
 mod simulate;
@@ -11,6 +12,7 @@ mod utils;
 
 pub use bitstring::BitString;
 pub use circuit::{Circuit, CircuitCreationError, Gate};
+pub use config::{Config, MaxThreads};
 
 pub use simulate::simulate_circuit;
 #[cfg(feature = "gpu")]

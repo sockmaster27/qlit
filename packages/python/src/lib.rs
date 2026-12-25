@@ -1,8 +1,10 @@
+use std::num::NonZeroUsize;
+
 use num_complex::Complex;
 use pyo3::{PyAny, PyErr, exceptions::PyValueError, prelude::*, types::PyString, wrap_pyfunction};
 use qlit::{
-    BitString, Circuit, Gate, initialize_global, simulate_circuit, simulate_circuit_gpu,
-    simulate_circuit_hybrid,
+    BitString, Circuit, Config, Gate, MaxThreads, initialize_global, simulate_circuit,
+    simulate_circuit_gpu, simulate_circuit_hybrid,
 };
 use rand::{SeedableRng, rngs::Xoshiro128PlusPlus};
 
@@ -133,6 +135,71 @@ impl PyCircuit {
     }
 }
 
+/// Options controlling how a simulation is run.
+#[pyclass(get_all, set_all, eq, from_py_object)]
+#[derive(Debug, Clone, PartialEq)]
+#[pyo3(name = "Config")]
+struct PyConfig {
+    /// The maximum number of CPU threads to run the simulation on, or `None` to determine it automatically.
+    max_threads: Option<NonZeroUsize>,
+    /// An approximate upper bound to indicate how much memory the CPU simulator is allowed to allocate, in bytes.
+    /// This is shared between all CPU threads, and has no effect when simulating exclusively on the GPU.
+    /// Defaults to 1 GiB.
+    cpu_memory_budget: u64,
+    /// An approximate upper bound to indicate how much GPU memory the GPU simulator is allowed to allocate, in bytes.
+    /// With a dedicated GPU, this is an upper bound on both the GPU memory and the CPU memory used by the GPU simulator, each counted separately.
+    /// Defaults to 1 GiB.
+    gpu_memory_budget: u64,
+    /// Whether to panic if the only GPU adapter available is a software implementation
+    /// running on the CPU, rather than silently falling back to it.
+    ///
+    /// This functions on a best-effort basis, rejecting only drivers known to be software implementations.
+    require_hardware_gpu: bool,
+    /// Whether to write debug info to stderr.
+    debug_info: bool,
+}
+#[pymethods]
+impl PyConfig {
+    #[new]
+    #[pyo3(signature = (
+        *,
+        max_threads=None,
+        cpu_memory_budget=Config::default().cpu_memory_budget,
+        gpu_memory_budget=Config::default().gpu_memory_budget,
+        require_hardware_gpu=false,
+        debug_info=false,
+    ))]
+    fn new(
+        max_threads: Option<NonZeroUsize>,
+        cpu_memory_budget: u64,
+        gpu_memory_budget: u64,
+        require_hardware_gpu: bool,
+        debug_info: bool,
+    ) -> Self {
+        PyConfig {
+            max_threads,
+            cpu_memory_budget,
+            gpu_memory_budget,
+            require_hardware_gpu,
+            debug_info,
+        }
+    }
+}
+impl From<PyConfig> for Config {
+    fn from(config: PyConfig) -> Self {
+        Config {
+            max_threads: config
+                .max_threads
+                .map(MaxThreads::Count)
+                .unwrap_or(MaxThreads::Auto),
+            cpu_memory_budget: config.cpu_memory_budget,
+            gpu_memory_budget: config.gpu_memory_budget,
+            require_hardware_gpu: config.require_hardware_gpu,
+            debug_info: config.debug_info,
+        }
+    }
+}
+
 fn parse_basis_state(w: &Bound<PyString>, n: u32) -> PyResult<BitString> {
     let w_str = w.to_cow()?;
     let w_len = w_str.len();
@@ -155,29 +222,44 @@ fn parse_basis_state(w: &Bound<PyString>, n: u32) -> PyResult<BitString> {
 }
 
 #[pyfunction]
-#[pyo3(name = "simulate_circuit")]
-fn py_simulate_circuit(w: &Bound<PyString>, circuit: &PyCircuit) -> PyResult<Complex<f64>> {
+#[pyo3(name = "simulate_circuit", signature = (w, circuit, config=None))]
+fn py_simulate_circuit(
+    w: &Bound<PyString>,
+    circuit: &PyCircuit,
+    config: Option<PyConfig>,
+) -> PyResult<Complex<f64>> {
     Ok(simulate_circuit(
         &parse_basis_state(w, circuit.qubits())?,
         &circuit.0,
+        &config.map(Config::from).unwrap_or_default(),
     ))
 }
 
 #[pyfunction]
-#[pyo3(name = "simulate_circuit_gpu")]
-fn py_simulate_circuit_gpu(w: &Bound<PyString>, circuit: &PyCircuit) -> PyResult<Complex<f64>> {
+#[pyo3(name = "simulate_circuit_gpu", signature = (w, circuit, config=None))]
+fn py_simulate_circuit_gpu(
+    w: &Bound<PyString>,
+    circuit: &PyCircuit,
+    config: Option<PyConfig>,
+) -> PyResult<Complex<f64>> {
     Ok(simulate_circuit_gpu(
         &parse_basis_state(w, circuit.qubits())?,
         &circuit.0,
+        &config.map(Config::from).unwrap_or_default(),
     ))
 }
 
 #[pyfunction]
-#[pyo3(name = "simulate_circuit_hybrid")]
-fn py_simulate_circuit_hybrid(w: &Bound<PyString>, circuit: &PyCircuit) -> PyResult<Complex<f64>> {
+#[pyo3(name = "simulate_circuit_hybrid", signature = (w, circuit, config=None))]
+fn py_simulate_circuit_hybrid(
+    w: &Bound<PyString>,
+    circuit: &PyCircuit,
+    config: Option<PyConfig>,
+) -> PyResult<Complex<f64>> {
     Ok(simulate_circuit_hybrid(
         &parse_basis_state(w, circuit.qubits())?,
         &circuit.0,
+        &config.map(Config::from).unwrap_or_default(),
     ))
 }
 
@@ -188,6 +270,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_class::<PyGate>()?;
     m.add_class::<PyCircuit>()?;
+    m.add_class::<PyConfig>()?;
     m.add_function(wrap_pyfunction!(py_simulate_circuit, m)?)?;
     m.add_function(wrap_pyfunction!(py_simulate_circuit_gpu, m)?)?;
     m.add_function(wrap_pyfunction!(py_simulate_circuit_hybrid, m)?)?;

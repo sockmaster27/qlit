@@ -63,7 +63,48 @@ class Circuit:
     @property
     def gates(self) -> list[Gate]: ...
 
+class Config:
+    """
+    Options controlling how a simulation is run.
 
-def simulate_circuit(w: str, circuit: Circuit) -> complex: ...
-def simulate_circuit_gpu(w: str, circuit: Circuit) -> complex: ...
-def simulate_circuit_hybrid(w: str, circuit: Circuit) -> complex: ...
+    The config is copied when a simulation starts, so modifying it does not affect simulations already running.
+    """
+
+    max_threads: int | None
+    """The maximum number of CPU threads to run the simulation on, or `None` to determine it automatically."""
+    cpu_memory_budget: int
+    """
+    An approximate upper bound to indicate how much memory the CPU simulator is allowed to allocate, in bytes.
+    This is shared between all CPU threads, and has no effect when simulating exclusively on the GPU.
+    Defaults to 1 GiB.
+    """
+    gpu_memory_budget: int
+    """
+    An approximate upper bound to indicate how much GPU memory the GPU simulator is allowed to allocate, in bytes.
+    With a dedicated GPU, this is an upper bound on both the GPU memory and the CPU memory used by the GPU simulator, each counted separately.
+    Defaults to 1 GiB.
+    """
+    require_hardware_gpu: bool
+    """
+    Whether to panic (raising a `pyo3_runtime.PanicException`) if the only GPU adapter available
+    is a software implementation running on the CPU, rather than silently falling back to it.
+
+    This functions on a best-effort basis, rejecting only drivers known to be software implementations.
+    """
+    debug_info: bool
+    """Whether to write debug info to stderr, such as the number of threads and the GPU adapter in use."""
+
+    def __init__(
+        self,
+        *,
+        max_threads: int | None = None,
+        cpu_memory_budget: int = ...,
+        gpu_memory_budget: int = ...,
+        require_hardware_gpu: bool = False,
+        debug_info: bool = False,
+    ) -> None: ...
+
+
+def simulate_circuit(w: str, circuit: Circuit, config: Config | None = None) -> complex: ...
+def simulate_circuit_gpu(w: str, circuit: Circuit, config: Config | None = None) -> complex: ...
+def simulate_circuit_hybrid(w: str, circuit: Circuit, config: Config | None = None) -> complex: ...

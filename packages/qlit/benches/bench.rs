@@ -1,8 +1,17 @@
 use criterion::Criterion;
 use num_complex::Complex;
-use qlit::{BitString, Circuit, Gate, initialize_global};
+use qlit::{BitString, Circuit, Config, Gate, initialize_global};
 use rand::{Rng, RngExt, SeedableRng, rngs::Xoshiro128PlusPlus, seq::index::sample};
 use std::{hint::black_box, time::Duration};
+
+/// Used for the unmeasured validation runs,
+/// to log the GPU adapter/driver etc. without affecting the measurements.
+fn debug_config() -> Config {
+    Config {
+        debug_info: true,
+        ..Config::default()
+    }
+}
 
 fn init() {
     let _ = rayon::ThreadPoolBuilder::new().build_global();
@@ -138,22 +147,22 @@ mod cpu {
     pub fn cpu_small(c: &mut Criterion) {
         let (w, circuit) = setup(8, 64, 5);
         c.bench_function("cpu_small", |b| {
-            b.iter(|| simulate_circuit(black_box(&w), black_box(&circuit)))
+            b.iter(|| simulate_circuit(black_box(&w), black_box(&circuit), &Config::default()))
         });
     }
 
     pub fn cpu_large(c: &mut Criterion) {
         let (w, circuit) = setup(32, 512, 15);
         c.bench_function("cpu_large", |b| {
-            b.iter(|| simulate_circuit(black_box(&w), black_box(&circuit)))
+            b.iter(|| simulate_circuit(black_box(&w), black_box(&circuit), &Config::default()))
         });
     }
 
     pub fn cpu_hidden_shift(c: &mut Criterion) {
         let (w, circuit) = setup_hidden_shift();
-        check_hidden_shift(simulate_circuit(&w, &circuit));
+        check_hidden_shift(simulate_circuit(&w, &circuit, &debug_config()));
         c.bench_function("cpu_hidden_shift", |b| {
-            b.iter(|| simulate_circuit(black_box(&w), black_box(&circuit)))
+            b.iter(|| simulate_circuit(black_box(&w), black_box(&circuit), &Config::default()))
         });
     }
 }
@@ -166,22 +175,22 @@ mod gpu {
     pub fn gpu_small(c: &mut Criterion) {
         let (w, circuit) = setup(8, 64, 5);
         c.bench_function("gpu_small", |b| {
-            b.iter(|| simulate_circuit_gpu(black_box(&w), black_box(&circuit)))
+            b.iter(|| simulate_circuit_gpu(black_box(&w), black_box(&circuit), &Config::default()))
         });
     }
 
     pub fn gpu_large(c: &mut Criterion) {
         let (w, circuit) = setup(32, 512, 15);
         c.bench_function("gpu_large", |b| {
-            b.iter(|| simulate_circuit_gpu(black_box(&w), black_box(&circuit)))
+            b.iter(|| simulate_circuit_gpu(black_box(&w), black_box(&circuit), &Config::default()))
         });
     }
 
     pub fn gpu_hidden_shift(c: &mut Criterion) {
         let (w, circuit) = setup_hidden_shift();
-        check_hidden_shift(simulate_circuit_gpu(&w, &circuit));
+        check_hidden_shift(simulate_circuit_gpu(&w, &circuit, &debug_config()));
         c.bench_function("gpu_hidden_shift", |b| {
-            b.iter(|| simulate_circuit_gpu(black_box(&w), black_box(&circuit)))
+            b.iter(|| simulate_circuit_gpu(black_box(&w), black_box(&circuit), &Config::default()))
         });
     }
 }
@@ -194,22 +203,28 @@ mod hybrid {
     pub fn hybrid_small(c: &mut Criterion) {
         let (w, circuit) = setup(8, 64, 5);
         c.bench_function("hybrid_small", |b| {
-            b.iter(|| simulate_circuit_hybrid(black_box(&w), black_box(&circuit)))
+            b.iter(|| {
+                simulate_circuit_hybrid(black_box(&w), black_box(&circuit), &Config::default())
+            })
         });
     }
 
     pub fn hybrid_large(c: &mut Criterion) {
         let (w, circuit) = setup(32, 512, 15);
         c.bench_function("hybrid_large", |b| {
-            b.iter(|| simulate_circuit_hybrid(black_box(&w), black_box(&circuit)))
+            b.iter(|| {
+                simulate_circuit_hybrid(black_box(&w), black_box(&circuit), &Config::default())
+            })
         });
     }
 
     pub fn hybrid_hidden_shift(c: &mut Criterion) {
         let (w, circuit) = setup_hidden_shift();
-        check_hidden_shift(simulate_circuit_hybrid(&w, &circuit));
+        check_hidden_shift(simulate_circuit_hybrid(&w, &circuit, &debug_config()));
         c.bench_function("hybrid_hidden_shift", |b| {
-            b.iter(|| simulate_circuit_hybrid(black_box(&w), black_box(&circuit)))
+            b.iter(|| {
+                simulate_circuit_hybrid(black_box(&w), black_box(&circuit), &Config::default())
+            })
         });
     }
 }
