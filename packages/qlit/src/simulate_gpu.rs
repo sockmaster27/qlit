@@ -30,7 +30,7 @@ const MAX_STORAGE_BUFFERS: u32 = 3;
 /// 256 bytes is the strictest alignment that a device may require.
 const PARAMS_ALIGNMENT: usize = 256 / size_of::<u32>();
 /// Submit the pending steps once their parameters take up this many u32s.
-const MAX_PENDING_PARAMS: usize = (1 << 16) / size_of::<u32>();
+const MAX_PENDING_PARAMS: usize = (1 << 14) / size_of::<u32>();
 
 /// Initialize the global GPU context.
 ///
