@@ -26,6 +26,8 @@ const BLOCK_SIZE: u32 = (BLOCK_SIZE_BYTES * 8) as u32;
 const WORKGROUP_SIZE: u32 = 64;
 const U32_SIZE: u64 = size_of::<u32>() as u64;
 const COMPLEX_SIZE: u64 = 2 * size_of::<f32>() as u64;
+/// The largest number of storage buffers used by any one pipeline, which is that of `apply_gates`.
+const MAX_STORAGE_BUFFERS: u32 = 7;
 
 /// Initialize the global GPU context.
 ///
@@ -56,6 +58,30 @@ fn get_gpu(config: &Config) -> &'static GpuContext {
     gpu
 }
 
+/// Whether the adapter is capable of running the simulator's shaders.
+///
+/// This has to be checked explicitly, as [`wgpu::Instance::request_adapter`] may prefer
+/// an old GPU without support for compute shaders over a working software adapter.
+fn is_supported(adapter: &wgpu::Adapter) -> bool {
+    adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        && adapter.limits().max_storage_buffers_per_shader_stage >= MAX_STORAGE_BUFFERS
+}
+
+/// The order in which to prefer adapters, lowest first.
+/// This is the same as that of [`wgpu::PowerPreference::HighPerformance`].
+fn device_type_order(device_type: wgpu::DeviceType) -> u8 {
+    match device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::Other => 2,
+        wgpu::DeviceType::VirtualGpu => 3,
+        wgpu::DeviceType::Cpu => 4,
+    }
+}
+
 /// The global GPU context.
 /// Includes the initialized device, compiled shaders, etc.
 static GPU_CONTEXT: OnceLock<GpuContext> = OnceLock::new();
@@ -82,14 +108,12 @@ impl GpuContext {
     async fn new() -> GpuContext {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                // Without a preference, the first adapter found is used,
-                // which may be a software one even when there is a hardware GPU available.
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                ..Default::default()
-            })
+            .enumerate_adapters(wgpu::Backends::all())
             .await
-            .unwrap();
+            .into_iter()
+            .filter(is_supported)
+            .min_by_key(|adapter| device_type_order(adapter.get_info().device_type))
+            .expect("No supported GPU adapter found");
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: None,
