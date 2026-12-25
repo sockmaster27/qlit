@@ -113,10 +113,17 @@ fn apply_gates(
 }
 
 
+// The parameters of a single piz gate.
+// The explicit alignments are required for nesting structs in the uniform address space.
+struct PizParams {
+    @align(16) ci: Complex,
+    @align(16) cz: Complex,
+    @align(16) qubit: u32,
+    // Only used by dedup_apply_piz_gate.
+    c: u32,
+}
 // Shared between the piz gate compute shaders.
-@group(1) @binding(0) var<uniform> qubit: u32;
-@group(1) @binding(1) var<uniform> ci: Complex;
-@group(1) @binding(2) var<uniform> cz: Complex;
+@group(1) @binding(0) var<uniform> piz: PizParams;
 
 @compute
 @workgroup_size(64)
@@ -136,12 +143,12 @@ fn fork_apply_piz_gate(
     }
     w_coeffs[index_z] = w_coeffs[index_i];
 
-    w_coeffs[index_i] = mul(w_coeffs[index_i], ci);
+    w_coeffs[index_i] = mul(w_coeffs[index_i], piz.ci);
 
-    if w_bit(index_z, qubit) {
+    if w_bit(index_z, piz.qubit) {
         w_coeffs[index_z] = mul_minus_one(w_coeffs[index_z]);
     }
-    w_coeffs[index_z] = mul(w_coeffs[index_z], cz);
+    w_coeffs[index_z] = mul(w_coeffs[index_z], piz.cz);
 }
 
 @compute
@@ -155,13 +162,12 @@ fn dedup_apply_piz_gate_c_zero(
     }
 
     var z_coeff = w_coeffs[state_index];
-    if w_bit(state_index, qubit) {
+    if w_bit(state_index, piz.qubit) {
         z_coeff = mul_minus_one(z_coeff);
     }
-    w_coeffs[state_index] = add(mul(ci, w_coeffs[state_index]), mul(cz, z_coeff));
+    w_coeffs[state_index] = add(mul(piz.ci, w_coeffs[state_index]), mul(piz.cz, z_coeff));
 }
 
-@group(1) @binding(3) var<uniform> c: u32;
 // Shared between dedup_apply_piz_gate and compute_output.
 // The extended stabilizer tableau, laid out column-wise with interleaved x and z columns in the following way:
 // P1 -> x1 z1 x2 z2 ... xn zn | r | c1 c2 ... ct
@@ -186,13 +192,13 @@ fn dedup_apply_piz_gate(
         return;
     }
 
-    let i = xor_pair(m, c);
+    let i = xor_pair(m, piz.c);
     var z_coeff1 = w_coeffs[i.y];
     var z_coeff2 = w_coeffs[i.x];
-    if w_bit(i.y, qubit) {
+    if w_bit(i.y, piz.qubit) {
         z_coeff1 = mul_minus_one(z_coeff1);
     }
-    if w_bit(i.x, qubit) {
+    if w_bit(i.x, piz.qubit) {
         z_coeff2 = mul_minus_one(z_coeff2);
     }
     if !w_equal(i.x, i.y) {
@@ -200,8 +206,8 @@ fn dedup_apply_piz_gate(
         z_coeff2 = mul(z_coeff2, coeff_ratio(i.x, i.y, i.y));
     }
     
-    w_coeffs[i.x] = add(mul(ci, w_coeffs[i.x]), mul(cz, z_coeff1));
-    w_coeffs[i.y] = add(mul(ci, w_coeffs[i.y]), mul(cz, z_coeff2));
+    w_coeffs[i.x] = add(mul(piz.ci, w_coeffs[i.x]), mul(piz.cz, z_coeff1));
+    w_coeffs[i.y] = add(mul(piz.ci, w_coeffs[i.y]), mul(piz.cz, z_coeff2));
 }
 
 fn xor_pair(m: u32, c: u32) -> vec2<u32> {

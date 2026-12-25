@@ -1,6 +1,7 @@
 use std::{
     cmp::{max, min},
     mem,
+    num::NonZero,
     sync::{
         Arc, OnceLock,
         atomic::{self, AtomicBool},
@@ -26,6 +27,8 @@ const BLOCK_SIZE: u32 = (BLOCK_SIZE_BYTES * 8) as u32;
 const WORKGROUP_SIZE: u32 = 64;
 const U32_SIZE: u64 = size_of::<u32>() as u64;
 const COMPLEX_SIZE: u64 = 2 * size_of::<f32>() as u64;
+/// The size of `PizParams` in the shader, in bytes.
+const PIZ_PARAMS_SIZE: u64 = 48;
 /// The largest number of storage buffers used by any one pipeline, which is that of `apply_gates`.
 const MAX_STORAGE_BUFFERS: u32 = 7;
 
@@ -150,7 +153,7 @@ impl GpuContext {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
+                            has_dynamic_offset: true,
                             min_binding_size: None,
                         },
                         count: None,
@@ -189,7 +192,7 @@ impl GpuContext {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
+                            has_dynamic_offset: true,
                             min_binding_size: None,
                         },
                         count: None,
@@ -200,35 +203,13 @@ impl GpuContext {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("Fork Apply Piz Gate"),
                 entries: &[
-                    // qubit
+                    // piz
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // ci
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // cz
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
+                            has_dynamic_offset: true,
                             min_binding_size: None,
                         },
                         count: None,
@@ -239,46 +220,13 @@ impl GpuContext {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("Dedup Apply Piz Gate"),
                 entries: &[
-                    // qubit
+                    // piz
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // ci
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // cz
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // c
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
+                            has_dynamic_offset: true,
                             min_binding_size: None,
                         },
                         count: None,
@@ -289,7 +237,7 @@ impl GpuContext {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
+                            has_dynamic_offset: true,
                             min_binding_size: None,
                         },
                         count: None,
@@ -300,7 +248,7 @@ impl GpuContext {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
+                            has_dynamic_offset: true,
                             min_binding_size: None,
                         },
                         count: None,
@@ -411,7 +359,7 @@ impl GpuContext {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
+                            has_dynamic_offset: true,
                             min_binding_size: None,
                         },
                         count: None,
@@ -422,7 +370,7 @@ impl GpuContext {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
+                            has_dynamic_offset: true,
                             min_binding_size: None,
                         },
                         count: None,
@@ -569,20 +517,27 @@ pub struct GpuSimulator<'a> {
     /// The parts of it needed by the GPU are uploaded (read-only) on demand.
     tableau: ExtendedTableau,
 
-    c_cols_buf: wgpu::Buffer,
+    /// The compute pass currently being recorded into `encoder`, if any.
+    /// Must be ended before using `encoder` for anything else.
+    pass: Option<wgpu::ComputePass<'static>>,
+
+    params: ParamArena,
+    /// The offset of the current number of c columns in `params`,
+    /// or `None` if it hasn't been pushed since it last changed or `params` was last flushed.
+    c_cols_offset: Option<u32>,
+
     ws_buf: wgpu::Buffer,
     w_coeffs_buf: wgpu::Buffer,
     global_bind_group: wgpu::BindGroup,
-
-    tableau_buf: wgpu::Buffer,
-    pivots_buf: wgpu::Buffer,
 
     path_buf: wgpu::Buffer,
     apply_gates_bind_group_index: usize,
     apply_gates_bind_groups: Vec<Option<wgpu::BindGroup>>,
 
-    h_row_buf: wgpu::Buffer,
     update_before_h_bind_group: wgpu::BindGroup,
+    /// Shared between fork_apply_piz_gate and dedup_apply_piz_gate_c_zero.
+    fork_apply_piz_gate_bind_group: wgpu::BindGroup,
+    dedup_apply_piz_gate_bind_group: wgpu::BindGroup,
 
     output_buf: wgpu::Buffer,
     output_read_buf: wgpu::Buffer,
@@ -620,11 +575,9 @@ impl<'a> GpuSimulator<'a> {
     /// as well as short-lived staging buffers.
     fn max_states_in_gpu_memory(n: u32, budget: u64) -> u64 {
         // The number of states must fit in a u32, which bounds the number of c columns.
-        let tableau_buf = u64::from(tableau_block_length(n, u32::BITS)) * BLOCK_SIZE_BYTES;
-        let pivots_buf = U32_SIZE * u64::from(n);
-        let h_row_buf = u64::from(h_row_length(n)) * U32_SIZE;
+        let params_buf = ParamArena::capacity(&get_or_init_gpu().device.limits(), n, u32::BITS);
         let w_target_buf = w_size(n);
-        let fixed = tableau_buf + pivots_buf + h_row_buf + w_target_buf;
+        let fixed = params_buf + w_target_buf;
 
         let ws_buf = w_size(n);
         let w_coeffs_buf = COMPLEX_SIZE;
@@ -667,12 +620,7 @@ impl<'a> GpuSimulator<'a> {
                 contents: &n.to_ne_bytes(),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-        let c_cols_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("c_cols"),
-            size: U32_SIZE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let params = ParamArena::new(gpu, n, max_c_cols);
         let ws_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ws"),
             size: w_size(n) * max_batches_u64,
@@ -686,21 +634,7 @@ impl<'a> GpuSimulator<'a> {
             mapped_at_creation: false,
         });
         let global_bind_group =
-            Self::new_global_bind_group(gpu, &n_buf, &c_cols_buf, &ws_buf, &w_coeffs_buf);
-
-        let tableau_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tableau"),
-            size: u64::from(tableau_block_length(n, max_c_cols)) * BLOCK_SIZE_BYTES,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        // See `pivots` in the shader.
-        let pivots_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pivots"),
-            size: U32_SIZE * u64::from(n),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+            Self::new_global_bind_group(gpu, &n_buf, &params, &ws_buf, &w_coeffs_buf);
 
         let path_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("path"),
@@ -712,21 +646,43 @@ impl<'a> GpuSimulator<'a> {
         let apply_gates_bind_groups =
             Self::apply_gates_bind_groups(gpu, circuit, path_length, &path_buf);
 
-        // See `HRow` in the shader.
-        let h_row_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("h_row"),
-            size: u64::from(h_row_length(n)) * U32_SIZE,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let update_before_h_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Update Before H Bind Group"),
             layout: &gpu.update_before_h_bind_group_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: h_row_buf.as_entire_binding(),
+                resource: params.binding(h_row_size(n)),
             }],
         });
+
+        let fork_apply_piz_gate_bind_group =
+            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Fork Apply Piz Gate"),
+                layout: &gpu.fork_apply_piz_gate_bind_group_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.binding(PIZ_PARAMS_SIZE),
+                }],
+            });
+        let dedup_apply_piz_gate_bind_group =
+            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Dedup Apply Piz Gate"),
+                layout: &gpu.dedup_apply_piz_gate_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params.binding(PIZ_PARAMS_SIZE),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: params.binding(tableau_size(n, max_c_cols)),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: params.binding(pivots_size(n)),
+                    },
+                ],
+            });
 
         let w_target_buf = gpu
             .device
@@ -761,11 +717,11 @@ impl<'a> GpuSimulator<'a> {
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: tableau_buf.as_entire_binding(),
+                    resource: params.binding(tableau_size(n, max_c_cols)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
-                    resource: pivots_buf.as_entire_binding(),
+                    resource: params.binding(pivots_size(n)),
                 },
             ],
         });
@@ -780,20 +736,22 @@ impl<'a> GpuSimulator<'a> {
 
             tableau,
 
-            c_cols_buf,
+            pass: None,
+
+            params,
+            c_cols_offset: None,
+
             ws_buf,
             w_coeffs_buf,
             global_bind_group,
-
-            tableau_buf,
-            pivots_buf,
 
             path_buf,
             apply_gates_bind_group_index: 0,
             apply_gates_bind_groups,
 
-            h_row_buf,
             update_before_h_bind_group,
+            fork_apply_piz_gate_bind_group,
+            dedup_apply_piz_gate_bind_group,
 
             output_buf,
             output_read_buf,
@@ -804,7 +762,7 @@ impl<'a> GpuSimulator<'a> {
     fn new_global_bind_group(
         gpu: &GpuContext,
         n_buf: &wgpu::Buffer,
-        c_cols_buf: &wgpu::Buffer,
+        params: &ParamArena,
         ws_buf: &wgpu::Buffer,
         w_coeffs_buf: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
@@ -818,7 +776,7 @@ impl<'a> GpuSimulator<'a> {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: c_cols_buf.as_entire_binding(),
+                    resource: params.binding(U32_SIZE),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -1058,13 +1016,11 @@ impl<'a> GpuSimulator<'a> {
                 }
                 PizDeduplicate(c, ci, cz, a) => {
                     self.dispatch_gates();
-                    self.upload_tableau();
                     self.dedup_apply_piz_gate(c, ci, cz, a);
                 }
             }
         }
         self.dispatch_gates();
-        self.upload_tableau();
         self.compute_output();
         self.submit_encoder();
 
@@ -1102,159 +1058,116 @@ impl<'a> GpuSimulator<'a> {
 
     fn zero(&mut self) {
         self.tableau.reset_zero();
+        self.c_cols_offset = None;
         self.apply_gates_bind_group_index = 0;
 
         self.encoder.clear_buffer(&self.ws_buf, 0, None);
-        self.encoder.clear_buffer(&self.c_cols_buf, 0, None);
-        upload(
-            self.gpu,
-            &mut self.encoder,
-            &self.w_coeffs_buf,
-            &encode_complex([Complex::ONE]),
-        );
+        self.gpu
+            .queue
+            .write_buffer(&self.w_coeffs_buf, 0, &encode_complex([Complex::ONE]));
     }
 
     fn dispatch_gates(&mut self) {
-        match &self.apply_gates_bind_groups[self.apply_gates_bind_group_index] {
-            Some(bind_group) => {
-                let workgroups = self.contained_states().div_ceil(WORKGROUP_SIZE);
-                let mut pass = self.encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.gpu.apply_gates_pipeline);
-                pass.set_bind_group(0, &self.global_bind_group, &[]);
-                pass.set_bind_group(1, bind_group, &[]);
-                pass.dispatch_workgroups(workgroups, 1, 1);
-            }
-            None => {
-                // No gates to apply - dispatching an empty buffer will fail.
-            }
+        // If there are no gates to apply, there is no bind group - dispatching an empty buffer will fail.
+        if let Some(bind_group) =
+            self.apply_gates_bind_groups[self.apply_gates_bind_group_index].clone()
+        {
+            self.reserve_params();
+            self.dispatch(
+                &self.gpu.apply_gates_pipeline,
+                &bind_group,
+                &[],
+                self.contained_states(),
+            );
         }
         self.apply_gates_bind_group_index += 1;
     }
 
+    /// Record a dispatch of `pipeline` with at least `threads` threads.
+    ///
+    /// All dispatches between two submissions share a single compute pass, which still synchronizes them with each other.
+    ///
+    /// `offsets` are the offsets into `params` of the dynamic bindings of `bind_group`.
+    /// To make sure that they're not invalidated, [`Self::reserve_params`] must be called before pushing them.
+    fn dispatch(
+        &mut self,
+        pipeline: &wgpu::ComputePipeline,
+        bind_group: &wgpu::BindGroup,
+        offsets: &[u32],
+        threads: u32,
+    ) {
+        let c_cols = self.tableau.c_cols() as u32;
+        let c_cols_offset = *self
+            .c_cols_offset
+            .get_or_insert_with(|| self.params.push(&c_cols.to_ne_bytes(), U32_SIZE));
+        let pass = self.pass.get_or_insert_with(|| {
+            self.encoder
+                .begin_compute_pass(&Default::default())
+                .forget_lifetime()
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.global_bind_group, &[c_cols_offset]);
+        pass.set_bind_group(1, bind_group, offsets);
+        pass.dispatch_workgroups(threads.div_ceil(WORKGROUP_SIZE), 1, 1);
+    }
+
+    /// Make sure that there's enough space in `params` for the parameters of any one dispatch,
+    /// submitting the preceding dispatches if necessary.
+    fn reserve_params(&mut self) {
+        if !self.params.fits_dispatch() {
+            self.submit_encoder();
+        }
+    }
+
     /// Submits everything in the current command encoder to the GPU and resets the encoder.
     fn submit_encoder(&mut self) {
+        self.pass = None;
+        self.params.flush(&self.gpu.queue);
+        self.c_cols_offset = None;
+
         let new_encoder = self.gpu.device.create_command_encoder(&Default::default());
         let encoder = mem::replace(&mut self.encoder, new_encoder);
         self.gpu.queue.submit([encoder.finish()]);
     }
 
-    /// Bring the CPU-side tableau into RREF and upload it to the GPU along with its pivots.
-    fn upload_tableau(&mut self) {
+    /// Bring the CPU-side tableau into RREF and push it to `params` along with its pivots,
+    /// returning their respective offsets.
+    fn push_tableau(&mut self) -> (u32, u32) {
+        let n = self.circuit.qubits();
         let (blocks, pivots) = self.tableau.serialize_rref();
-        upload(
-            self.gpu,
-            &mut self.encoder,
-            &self.tableau_buf,
-            &encode_u32s(&blocks),
-        );
-        upload(
-            self.gpu,
-            &mut self.encoder,
-            &self.pivots_buf,
-            &encode_u32s(&pivots),
-        );
+        (
+            self.params
+                .push(&encode_u32s(&blocks), tableau_size(n, self.max_c_cols)),
+            self.params.push(&encode_u32s(&pivots), pivots_size(n)),
+        )
     }
 
     fn dedup_apply_piz_gate_c_zero(&mut self, ci: Complex<f64>, cz: Complex<f64>, a: u32) {
-        let bind_group = self.piz_bind_group(
-            &self.gpu.fork_apply_piz_gate_bind_group_layout,
-            "Dedup Apply Piz Gate C Zero Bind Group",
-            ci,
-            cz,
-            a,
-            None,
+        self.reserve_params();
+        let piz = self
+            .params
+            .push(&encode_piz_params(ci, cz, a, 0), PIZ_PARAMS_SIZE);
+        self.dispatch(
+            &self.gpu.dedup_apply_piz_gate_c_zero_pipeline,
+            &self.fork_apply_piz_gate_bind_group.clone(),
+            &[piz],
+            self.contained_states(),
         );
-
-        let workgroups = self.contained_states().div_ceil(WORKGROUP_SIZE);
-        let mut pass = self.encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&self.gpu.dedup_apply_piz_gate_c_zero_pipeline);
-        pass.set_bind_group(0, &self.global_bind_group, &[]);
-        pass.set_bind_group(1, &bind_group, &[]);
-        pass.dispatch_workgroups(workgroups, 1, 1);
     }
 
-    /// Assumes that the tableau has just been uploaded with [`Self::upload_tableau`].
     fn dedup_apply_piz_gate(&mut self, c: usize, ci: Complex<f64>, cz: Complex<f64>, a: u32) {
-        let bind_group = self.piz_bind_group(
-            &self.gpu.dedup_apply_piz_gate_bind_group_layout,
-            "Dedup Apply Piz Gate Bind Group",
-            ci,
-            cz,
-            a,
-            Some(c as u32),
+        self.reserve_params();
+        let piz = self
+            .params
+            .push(&encode_piz_params(ci, cz, a, c as u32), PIZ_PARAMS_SIZE);
+        let (tableau, pivots) = self.push_tableau();
+        self.dispatch(
+            &self.gpu.dedup_apply_piz_gate_pipeline,
+            &self.dedup_apply_piz_gate_bind_group.clone(),
+            &[piz, tableau, pivots],
+            // One thread per pair of states.
+            self.contained_states() / 2,
         );
-
-        // One thread per pair of states.
-        let workgroups = (self.contained_states() / 2).div_ceil(WORKGROUP_SIZE);
-        let mut pass = self.encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&self.gpu.dedup_apply_piz_gate_pipeline);
-        pass.set_bind_group(0, &self.global_bind_group, &[]);
-        pass.set_bind_group(1, &bind_group, &[]);
-        pass.dispatch_workgroups(workgroups, 1, 1);
-    }
-
-    /// Creates the group 1 bind group shared by the piz gate kernels.
-    fn piz_bind_group(
-        &self,
-        layout: &wgpu::BindGroupLayout,
-        label: &str,
-        ci: Complex<f64>,
-        cz: Complex<f64>,
-        a: u32,
-        c: Option<u32>,
-    ) -> wgpu::BindGroup {
-        let uniform = |label: &str, contents: &[u8]| {
-            self.gpu
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents,
-                    usage: wgpu::BufferUsages::UNIFORM,
-                })
-        };
-        let qubit_buf = uniform("qubit", &a.to_ne_bytes());
-        let ci_buf = uniform("ci", &encode_complex([ci]));
-        let cz_buf = uniform("cz", &encode_complex([cz]));
-        let c_buf = c.map(|c| uniform("c", &c.to_ne_bytes()));
-
-        let mut entries = vec![
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: qubit_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: ci_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: cz_buf.as_entire_binding(),
-            },
-        ];
-        if let Some(c_buf) = &c_buf {
-            entries.extend([
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: c_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.tableau_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.pivots_buf.as_entire_binding(),
-                },
-            ]);
-        }
-
-        self.gpu
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout,
-                entries: &entries,
-            })
     }
 
     fn fork_apply_piz_gate(&mut self, ci: Complex<f64>, cz: Complex<f64>, a: u32) {
@@ -1263,30 +1176,19 @@ impl<'a> GpuSimulator<'a> {
             "Cannot fork beyond max_c_cols"
         );
 
-        let bind_group = self.piz_bind_group(
-            &self.gpu.fork_apply_piz_gate_bind_group_layout,
-            "Fork Apply Piz Gate Bind Group",
-            ci,
-            cz,
-            a,
-            None,
+        self.reserve_params();
+        let piz = self
+            .params
+            .push(&encode_piz_params(ci, cz, a, 0), PIZ_PARAMS_SIZE);
+        self.dispatch(
+            &self.gpu.fork_apply_piz_gate_pipeline,
+            &self.fork_apply_piz_gate_bind_group.clone(),
+            &[piz],
+            self.contained_states(),
         );
-
-        let workgroups = self.contained_states().div_ceil(WORKGROUP_SIZE);
-        let mut pass = self.encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&self.gpu.fork_apply_piz_gate_pipeline);
-        pass.set_bind_group(0, &self.global_bind_group, &[]);
-        pass.set_bind_group(1, &bind_group, &[]);
-        pass.dispatch_workgroups(workgroups, 1, 1);
-        drop(pass);
 
         self.tableau.fork_apply_z_gate(index(a));
-        upload(
-            self.gpu,
-            &mut self.encoder,
-            &self.c_cols_buf,
-            &(self.tableau.c_cols() as u32).to_ne_bytes(),
-        );
+        self.c_cols_offset = None;
     }
 
     /// Update ws and w_coeffs in preparation for applying an H gate to the a'th qubit.
@@ -1305,26 +1207,29 @@ impl<'a> GpuSimulator<'a> {
             // A zero ratio stays zero no matter the sign, so the remaining fields don't matter.
             None => h_row.extend(encode_complex([Complex::ZERO])),
         }
-        upload(self.gpu, &mut self.encoder, &self.h_row_buf, &h_row);
 
-        let workgroups = self.contained_states().div_ceil(WORKGROUP_SIZE);
-        let mut pass = self.encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&self.gpu.update_before_h_pipeline);
-        pass.set_bind_group(0, &self.global_bind_group, &[]);
-        pass.set_bind_group(1, &self.update_before_h_bind_group, &[]);
-        pass.dispatch_workgroups(workgroups, 1, 1);
+        self.reserve_params();
+        let h_row = self.params.push(&h_row, h_row_size(self.circuit.qubits()));
+        self.dispatch(
+            &self.gpu.update_before_h_pipeline,
+            &self.update_before_h_bind_group.clone(),
+            &[h_row],
+            self.contained_states(),
+        );
     }
 
-    /// Assumes that the tableau has just been uploaded with [`Self::upload_tableau`].
     fn compute_output(&mut self) {
-        let workgroups = self.contained_states().div_ceil(WORKGROUP_SIZE);
-        let mut pass = self.encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&self.gpu.compute_output_pipeline);
-        pass.set_bind_group(0, &self.global_bind_group, &[]);
-        pass.set_bind_group(1, &self.compute_output_bind_group, &[]);
-        pass.dispatch_workgroups(workgroups, 1, 1);
-        drop(pass);
+        self.reserve_params();
+        let (tableau, pivots) = self.push_tableau();
+        self.dispatch(
+            &self.gpu.compute_output_pipeline,
+            &self.compute_output_bind_group.clone(),
+            &[tableau, pivots],
+            self.contained_states(),
+        );
 
+        // End the pass to be able to record the copy.
+        self.pass = None;
         self.encoder
             .copy_buffer_to_buffer(&self.output_buf, 0, &self.output_read_buf, 0, None);
     }
@@ -1335,23 +1240,105 @@ impl<'a> GpuSimulator<'a> {
     }
 }
 
-/// Record a copy of `data` into the start of `dst` in `encoder`.
+/// A GPU buffer holding the parameters that change between dispatches,
+/// which are bound using dynamic offsets.
 ///
-/// Unlike [`wgpu::Queue::write_buffer`], which takes effect before all commands of the next submission,
-/// this is ordered with respect to the other commands recorded in the encoder,
-/// so the same buffer can be safely updated several times within one submission.
-fn upload(gpu: &GpuContext, encoder: &mut wgpu::CommandEncoder, dst: &wgpu::Buffer, data: &[u8]) {
-    if data.is_empty() {
-        return;
+/// This allows all the parameters used by a submission to be uploaded at once,
+/// without having to allocate any buffers or bind groups along the way.
+struct ParamArena {
+    buf: wgpu::Buffer,
+    /// The contents to be uploaded by the next [`Self::flush`].
+    data: Vec<u8>,
+    alignment: u64,
+    /// An upper bound on the space taken up by the parameters of a single dispatch.
+    max_dispatch_size: u64,
+}
+impl ParamArena {
+    /// The least capacity to allocate in bytes.
+    /// Exceeding the capacity is not an error, but causes additional submissions.
+    const MIN_CAPACITY: u64 = 1 << 18;
+
+    fn new(gpu: &GpuContext, n: u32, max_c_cols: u32) -> Self {
+        let limits = gpu.device.limits();
+        Self {
+            buf: gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("params"),
+                size: Self::capacity(&limits, n, max_c_cols),
+                usage: wgpu::BufferUsages::UNIFORM
+                    | wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            data: Vec::new(),
+            alignment: Self::alignment(&limits),
+            max_dispatch_size: Self::max_dispatch_size(&limits, n, max_c_cols),
+        }
     }
-    let staging = gpu
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Upload"),
-            contents: data,
-            usage: wgpu::BufferUsages::COPY_SRC,
-        });
-    encoder.copy_buffer_to_buffer(&staging, 0, dst, 0, data.len() as u64);
+
+    /// The size of the GPU buffer in bytes.
+    fn capacity(limits: &wgpu::Limits, n: u32, max_c_cols: u32) -> u64 {
+        max(
+            Self::MIN_CAPACITY,
+            Self::max_dispatch_size(limits, n, max_c_cols),
+        )
+    }
+
+    fn max_dispatch_size(limits: &wgpu::Limits, n: u32, max_c_cols: u32) -> u64 {
+        // No dispatch uses all of these at once.
+        [
+            U32_SIZE,
+            PIZ_PARAMS_SIZE,
+            h_row_size(n),
+            tableau_size(n, max_c_cols),
+            pivots_size(n),
+        ]
+        .into_iter()
+        .map(|size| size.next_multiple_of(Self::alignment(limits)))
+        .sum()
+    }
+
+    fn alignment(limits: &wgpu::Limits) -> u64 {
+        max(
+            limits.min_uniform_buffer_offset_alignment,
+            limits.min_storage_buffer_offset_alignment,
+        )
+        .into()
+    }
+
+    /// Get a binding of `size` bytes, to be used with the offsets returned by [`Self::push`].
+    fn binding(&self, size: u64) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.buf,
+            offset: 0,
+            size: NonZero::new(size),
+        })
+    }
+
+    /// Whether there's space left for the parameters of any one dispatch.
+    fn fits_dispatch(&self) -> bool {
+        self.data.len() as u64 + self.max_dispatch_size <= self.buf.size()
+    }
+
+    /// Add `data` for a binding of `size` bytes, returning its offset.
+    /// The offset is only valid until the next [`Self::flush`].
+    fn push(&mut self, data: &[u8], size: u64) -> u32 {
+        debug_assert!(data.len() as u64 <= size);
+        let offset = self.data.len();
+        let end = (offset as u64 + size).next_multiple_of(self.alignment);
+        debug_assert!(end <= self.buf.size());
+
+        self.data.extend_from_slice(data);
+        self.data.resize(end as usize, 0);
+        offset as u32
+    }
+
+    /// Upload the pushed data, to be visible to the next submission, and make the space available for reuse.
+    ///
+    /// Writes and submissions happen in order, so this doesn't affect any preceding submissions.
+    fn flush(&mut self, queue: &wgpu::Queue) {
+        queue.write_buffer(&self.buf, 0, &self.data);
+        self.data.clear();
+    }
 }
 
 /// Convert a qubit index to usize.
@@ -1364,19 +1351,23 @@ fn w_size(n: u32) -> u64 {
     u64::from(n.div_ceil(BLOCK_SIZE)) * BLOCK_SIZE_BYTES
 }
 
-/// Get the length of `HRow` in the shader, in u32s.
-fn h_row_length(n: u32) -> u32 {
+/// Get the size of `HRow` in the shader, in bytes.
+fn h_row_size(n: u32) -> u64 {
     // qubit, ratio (2) and c_mask, followed by a z bit per qubit.
-    4 + n.div_ceil(BLOCK_SIZE)
+    U32_SIZE * 4 + w_size(n)
 }
 
 /// Get the block-length of the columns in the tableau.
 fn column_block_length(n: u32) -> u32 {
     n.div_ceil(BLOCK_SIZE)
 }
-/// Get the length of the tableau in blocks, with room for `max_c_cols` c columns.
-fn tableau_block_length(n: u32, max_c_cols: u32) -> u32 {
-    column_block_length(n) * (n + n + 1 + max_c_cols)
+/// Get the size of the tableau in bytes, with room for `max_c_cols` c columns.
+fn tableau_size(n: u32, max_c_cols: u32) -> u64 {
+    u64::from(column_block_length(n) * (n + n + 1 + max_c_cols)) * BLOCK_SIZE_BYTES
+}
+/// Get the size of `pivots` in the shader, in bytes.
+fn pivots_size(n: u32) -> u64 {
+    U32_SIZE * u64::from(n)
 }
 
 /// Encode u32 values using native endianness.
@@ -1404,6 +1395,13 @@ where
         .flat_map(|c| [c.re as f32, c.im as f32])
         .flat_map(|x| x.to_ne_bytes())
         .collect()
+}
+
+/// Encode the parameters of a piz gate as the WGSL struct `PizParams`.
+fn encode_piz_params(ci: Complex<f64>, cz: Complex<f64>, a: u32, c: u32) -> Vec<u8> {
+    let mut bytes = encode_complex([ci, Complex::ZERO, cz, Complex::ZERO]);
+    bytes.extend(encode_u32s(&[a, c]));
+    bytes
 }
 
 /// Convert the contents of a slice of bytes into an iterator over Complex<f32> using native endianness.
