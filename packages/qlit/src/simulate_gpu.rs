@@ -14,7 +14,7 @@ use crate::{
     config::Config,
     plan::{CircuitPlanned, GatePlanned},
     tableau::ExtendedTableau,
-    utils::{INDEX_TOO_LARGE, log_debug_info},
+    utils::{INDEX_TOO_LARGE, log_debug_info, pack_bits},
 };
 
 type BitBlock = u32;
@@ -195,7 +195,7 @@ impl GpuContext {
 pub struct GpuSimulator<'a> {
     gpu: &'static GpuContext,
     circuit: &'a CircuitPlanned,
-    /// The basis state to compute the coefficient of, with one element per qubit.
+    /// The basis state to compute the coefficient of, packed in the same way as each basis state in `ws`.
     w_target: Vec<u32>,
 
     tableau: ExtendedTableau,
@@ -229,6 +229,7 @@ struct Params {
     ratio: Complex<f64>,
     c_mask: u32,
     gate_count: u32,
+    row_count: u32,
     data: Vec<u32>,
 }
 impl<'a> GpuSimulator<'a> {
@@ -285,7 +286,7 @@ impl<'a> GpuSimulator<'a> {
         Self {
             gpu,
             circuit,
-            w_target: w.iter().map(u32::from).collect(),
+            w_target: pack_bits(w.iter()),
 
             tableau: ExtendedTableau::zero(index(n), circuit.fork_gates()),
             gates: Vec::new(),
@@ -443,12 +444,15 @@ impl<'a> GpuSimulator<'a> {
     }
 
     fn dedup_apply_piz_gate(&mut self, c: usize, ci: Complex<f64>, cz: Complex<f64>, a: u32) {
-        let (pipeline, data) = if c == 0 {
-            (&self.gpu.dedup_apply_piz_gate_c_zero_pipeline, Vec::new())
+        let (pipeline, (row_count, data)) = if c == 0 {
+            (
+                &self.gpu.dedup_apply_piz_gate_c_zero_pipeline,
+                Default::default(),
+            )
         } else {
             (
                 &self.gpu.dedup_apply_piz_gate_pipeline,
-                self.encode_tableau(),
+                self.tableau.serialize_rref(),
             )
         };
         self.add_step(
@@ -458,6 +462,7 @@ impl<'a> GpuSimulator<'a> {
                 ci,
                 cz,
                 c: c as u32,
+                row_count,
                 data,
                 ..Default::default()
             },
@@ -466,22 +471,16 @@ impl<'a> GpuSimulator<'a> {
 
     /// Replace `w_coeffs` with the contribution of each state to the final result.
     fn compute_output(&mut self) {
-        let mut data = self.encode_tableau();
+        let (row_count, mut data) = self.tableau.serialize_rref();
         data.extend(&self.w_target);
         self.add_step(
             &self.gpu.compute_output_pipeline,
             Params {
+                row_count,
                 data,
                 ..Default::default()
             },
         );
-    }
-
-    /// Bring the tableau into RREF, and get its pivots followed by the tableau itself.
-    fn encode_tableau(&mut self) -> Vec<u32> {
-        let (blocks, mut pivots) = self.tableau.serialize_rref();
-        pivots.extend(blocks);
-        pivots
     }
 
     /// Write down a step to be performed on all the current states.
@@ -592,6 +591,7 @@ impl Params {
         out.extend(encode_complex(self.ratio));
         out.push(self.c_mask);
         out.push(self.gate_count);
+        out.push(self.row_count);
         out.extend(self.data);
     }
 }

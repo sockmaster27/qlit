@@ -7,7 +7,7 @@ use rand::{Rng, RngExt};
 
 use crate::bitstring::{BitStringArray, BitStringSlice};
 #[cfg(feature = "gpu")]
-use crate::utils::INDEX_TOO_LARGE;
+use crate::utils::{INDEX_TOO_LARGE, pack_bits};
 use crate::utils::{bit_indices, bitmask, flip_bit, set_bit, unset_bit};
 
 type BitBlock = u64;
@@ -663,40 +663,67 @@ impl ExtendedTableau {
 /// The parts of the tableau needed by the GPU simulator, in the form it consumes them.
 #[cfg(feature = "gpu")]
 impl ExtendedTableau {
-    /// The size in bits of the blocks in the data produced for the GPU simulator.
-    const SERIALIZED_BLOCK_SIZE: usize = u32::BITS as usize;
-
     /// Return the current number of active c-columns in the tableau.
     pub fn c_cols(&self) -> usize {
         self.c_cols
     }
 
-    /// Bring the tableau into RREF and return all its active columns,
-    /// along with the pivot of each row, encoded as the pivot column plus one (0 if the row has no pivot).
+    /// Bring the tableau into RREF and return the number of rows that have a pivot, along with those rows.
     ///
-    /// The columns are laid out like [`Self::tableau`], but with 32-bit blocks,
-    /// and each column having just enough blocks to hold `n` rows, i.e. leaving out the auxiliary row.
-    pub fn serialize_rref(&mut self) -> (Vec<u32>, Vec<u32>) {
-        let n = self.n;
+    /// Each row is laid out as: pivot, phase, c, x, z.
+    /// - i^phase is the product of the sign of the row, and an i for each [`Pauli::Y`] element.
+    /// - c is a bitmask where the j'th least significant bit holds the j'th c bit.
+    /// - x and z are packed in the same way as by [`pack_bits`].
+    pub fn serialize_rref(&mut self) -> (u32, Vec<u32>) {
         self.bring_into_rref();
 
-        let serialized_column_length = n.div_ceil(Self::SERIALIZED_BLOCK_SIZE);
-        let blocks = self.tableau[..tableau_block_length(n, self.c_cols)]
-            .chunks_exact(column_block_length(n))
-            .flat_map(|column| {
-                // Rows are numbered from the most significant bit, so the high half comes first.
-                column
-                    .iter()
-                    .flat_map(|&block: &u64| [(block >> u32::BITS) as u32, block as u32])
-                    .take(serialized_column_length)
-            })
-            .collect();
-        let pivots = self
-            .row_pivots
-            .iter()
-            .map(|p| p.map_or(0, |q| u32::try_from(q).expect(INDEX_TOO_LARGE) + 1))
-            .collect();
-        (blocks, pivots)
+        let n = self.n;
+        let x_start = 3;
+        let z_start = x_start + n.div_ceil(32);
+        let row_size = z_start + n.div_ceil(32);
+
+        // Since the tableau is stored column-wise, going through the set bits of each column
+        // is a lot faster than looking up the bits of each row.
+        let mut rows = vec![0; n * row_size];
+        for q in 0..n {
+            for row in self.rows_with_bit(2 * q) {
+                rows[row * row_size + x_start + q / 32] |= bitmask::<u32>(q % 32);
+            }
+            for row in self.rows_with_bit(2 * q + 1) {
+                rows[row * row_size + z_start + q / 32] |= bitmask::<u32>(q % 32);
+            }
+        }
+        for row in self.rows_with_bit(n + n) {
+            rows[row * row_size + 1] = 2;
+        }
+        for j in 0..self.c_cols {
+            for row in self.rows_with_bit(n + n + 1 + j) {
+                rows[row * row_size + 2] |= 1 << j;
+            }
+        }
+
+        let mut row_count = 0;
+        let mut rows_with_pivot = Vec::with_capacity(rows.len());
+        for (row, pivot) in rows.chunks_exact_mut(row_size).zip(&self.row_pivots) {
+            if let Some(pivot) = *pivot {
+                row[0] = pivot.try_into().expect(INDEX_TOO_LARGE);
+                let (x, z) = row[x_start..].split_at(z_start - x_start);
+                let y_count: u32 = x.iter().zip(z).map(|(x, z)| (x & z).count_ones()).sum();
+                row[1] += y_count;
+
+                row_count += 1;
+                rows_with_pivot.extend_from_slice(row);
+            }
+        }
+        (row_count, rows_with_pivot)
+    }
+    /// Get the rows that have a set bit in the j'th column.
+    fn rows_with_bit(&self, j: usize) -> impl Iterator<Item = usize> {
+        let n = self.n;
+        (0..column_block_length(n)).flat_map(move |i| {
+            bit_indices(self.tableau[column_block_index(n, i, j)])
+                .map(move |bit_index| BLOCK_SIZE * i + bit_index)
+        })
     }
 
     /// Bring the tableau into RREF and return the row encoding the coeff. ratios between
@@ -704,21 +731,14 @@ impl ExtendedTableau {
     ///
     /// Returns `None` if all of these ratios are zero.
     pub fn flipped_bit_row(&mut self, flipped_bit: usize) -> Option<FlippedBitRow> {
-        let n = self.n;
         let row = self.flipped_bit_row_index(flipped_bit)?;
-
-        let mut z = vec![0u32; n.div_ceil(Self::SERIALIZED_BLOCK_SIZE)];
-        for q in (0..n).filter(|&q| self.z_bit(row, q)) {
-            let block_index = q / Self::SERIALIZED_BLOCK_SIZE;
-            z[block_index] = set_bit(z[block_index], q % Self::SERIALIZED_BLOCK_SIZE);
-        }
         let phase = self.stabilizer_matrix_entry_phase_part(row);
         Some(FlippedBitRow {
             ratio: if self.r_bit(row) { -phase } else { phase },
             c_mask: (0..self.c_cols)
                 .filter(|&j| self.c_bit(row, j))
                 .fold(0, |mask, j| mask | (1 << j)),
-            z,
+            z: pack_bits((0..self.n).map(|q| self.z_bit(row, q))),
         })
     }
 }

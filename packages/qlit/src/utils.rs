@@ -112,6 +112,25 @@ pub fn msb_index<B: BitBlock>(block: B) -> usize {
         .expect("msb_index does not fit into usize")
 }
 
+/// Pack the given bits into as few 32-bit blocks as possible, which is how the GPU simulator stores them.
+/// ```text
+/// pack_bits([0, 1, 1]) -> [01100000...]
+/// ```
+#[cfg(feature = "gpu")]
+pub fn pack_bits(bits: impl Iterator<Item = bool>) -> Vec<u32> {
+    let mut blocks = vec![];
+    for (i, bit) in bits.enumerate() {
+        let bit_index = i % 32;
+        if bit_index == 0 {
+            blocks.push(0);
+        }
+        if bit && let Some(block) = blocks.last_mut() {
+            *block = set_bit(*block, bit_index);
+        }
+    }
+    blocks
+}
+
 /// Write a line of debug info to stderr.
 pub fn log_debug_info(info: std::fmt::Arguments) {
     // Write to stderr directly rather than via `eprintln!`,

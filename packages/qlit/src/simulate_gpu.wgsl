@@ -34,6 +34,8 @@ struct Params {
 
     // The number of gates in data.
     gate_count: u32,
+    // The number of tableau rows in data.
+    row_count: u32,
     // Whatever doesn't have a fixed size. See each step for its contents.
     data: array<u32>,
 }
@@ -148,7 +150,7 @@ fn dedup_apply_piz_gate_c_zero(
     w_coeffs[state_index] = add(mul(params.ci, w_coeffs[state_index]), mul(params.cz, z_coeff));
 }
 
-// params.data contains the pivots and the tableau.
+// params.data contains the rows of the tableau.
 @compute
 @workgroup_size(64)
 fn dedup_apply_piz_gate(
@@ -234,7 +236,7 @@ fn coeff_ratio_flipped_bit(state_index: u32) -> Complex {
 
 
 // Turn each coefficient into the corresponding state's contribution to the final result.
-// params.data contains the pivots and the tableau, followed by the basis state to compute the coefficient of, with one element per qubit.
+// params.data contains the rows of the tableau, followed by the basis state to compute the coefficient of, packed in the same way as each w in ws.
 @compute
 @workgroup_size(64)
 fn compute_output(
@@ -246,205 +248,80 @@ fn compute_output(
         return;
     }
 
-    let r = coeff_ratio_target(state_index);
+    let r = coeff_ratio(state_index, W_TARGET, state_index);
     w_coeffs[state_index] = mul(w_coeffs[state_index], r);
 }
 
 
-// Assume tableau in RREF.
-// Get the ratio between the basis state ws[w1] and ws[w2].
-// Respects the sign of the s'th state.
+// Get the coefficient of the basis state w2 divided by that of w1, within the s'th state.
+// w1 and w2 are given by their index in ws, or as W_TARGET.
+//
+// Each row of the tableau describes how to get from any basis state, w, to another one, w ^ x, along with the ratio between them:
+//     coeff(w ^ x) = i^phase * (-1)^|w & z| * (-1)^|s & c| * coeff(w)
+// We start at w1, and apply one row at a time until we get to w2, multiplying the ratios along the way.
+//
+// Since the tableau is in RREF, each row is the only one that flips its own pivot.
+// So the rows we need to apply are exactly the ones where w1 and w2 differ at the pivot.
 fn coeff_ratio(w1: u32, w2: u32, s: u32) -> Complex {
     // We encode the result as i^phase, and let the phase wrap around modulo 4.
     var phase: u32 = 0;
 
-    // Determine the sign of the derived stabilizer.
-    for (var row: u32 = 0; row < params.n; row += 1) {
-        let pivot_plus1 = pivot_plus_one(row);
-        if pivot_plus1 != 0 {
-            let q = pivot_plus1 - 1;
-            if w_bit(w1, q) != w_bit(w2, q) && row_negative(s, row) {
-                phase += 2;
+    // Each block of w can be handled independently.
+    for (var b: u32 = 0; b < w_block_size(); b += 1) {
+        var w = w_block(w1, b);
+        for (var row: u32 = 0; row < params.row_count; row += 1) {
+            if !differs_at_pivot(w1, w2, row) {
+                continue;
             }
-        }
-    }
-
-    for (var q2: u32 = 0; q2 < params.n; q2 += 1) {
-        // Derive the q2'th tensor element of the stabilizer,
-        // including the phase change caused by multiplication of the individual Pauli matrices.
-        var x_acc = false;
-        var z_acc = false;
-        for (var row2: u32 = 0; row2 < params.n; row2 += 1) {
-            let pivot_plus1 = pivot_plus_one(row2);
-            if pivot_plus1 != 0 {
-                let q = pivot_plus1 - 1;
-                if w_bit(w1, q) != w_bit(w2, q) {
-                    let x_row = x_bit(row2, q2);
-                    let z_row = z_bit(row2, q2);
-                    phase += product_phase(x_acc, z_acc, x_row, z_row);
-                    x_acc = x_acc != x_row;
-                    z_acc = z_acc != z_row;
-                }
+            if b == 0 {
+                // This part is shared by all the blocks, so only count it once.
+                phase += row_phase(row) + 2 * countOneBits(s & row_c(row));
             }
+            phase += 2 * countOneBits(w & row_z(row, b));
+            w ^= row_x(row, b);
         }
-
-        // Note that we're indexing into the matrix at position P[w2, w1] (w2 and w1 are reversed).
-        let differs = w_bit(w1, q2) != w_bit(w2, q2);
-        if x_acc != differs {
-            // Multiply by 0
+        if w != w_block(w2, b) {
+            // There is no way to get from w1 to w2.
             return Complex(0.0, 0.0);
-        }
-        if x_acc && z_acc {
-            // Y
-            phase += 1;
-        }
-        if z_acc && w_bit(w1, q2) {
-            // Z or Y
-            phase += 2;
         }
     }
     return i_pow(phase);
 }
-
-// Assume tableau in RREF.
-// Same as coeff_ratio but with w1 and s both being state_index and w2 being w_target.
-fn coeff_ratio_target(state_index: u32) -> Complex {
-    // We encode the result as i^phase, and let the phase wrap around modulo 4.
-    var phase: u32 = 0;
-
-    // Determine the sign of the derived stabilizer.
-    for (var row: u32 = 0; row < params.n; row += 1) {
-        let pivot_plus1 = pivot_plus_one(row);
-        if pivot_plus1 != 0 {
-            let q = pivot_plus1 - 1;
-            if w_bit(state_index, q) != w_target_bit(q) && row_negative(state_index, row) {
-                phase += 2;
-            }
-        }
-    }
-
-    for (var q2: u32 = 0; q2 < params.n; q2 += 1) {
-        // Derive the q2'th tensor element of the stabilizer,
-        // including the phase change caused by multiplication of the individual Pauli matrices.
-        var x_acc = false;
-        var z_acc = false;
-        for (var row2: u32 = 0; row2 < params.n; row2 += 1) {
-            let pivot_plus1 = pivot_plus_one(row2);
-            if pivot_plus1 != 0 {
-                let q = pivot_plus1 - 1;
-                if w_bit(state_index, q) != w_target_bit(q) {
-                    let x_row = x_bit(row2, q2);
-                    let z_row = z_bit(row2, q2);
-                    phase += product_phase(x_acc, z_acc, x_row, z_row);
-                    x_acc = x_acc != x_row;
-                    z_acc = z_acc != z_row;
-                }
-            }
-        }
-
-        // Note that we're indexing into the matrix at position P[w2, w1] (w2 and w1 are reversed).
-        let differs = w_bit(state_index, q2) != w_target_bit(q2);
-        if x_acc != differs {
-            // Multiply by 0
-            return Complex(0.0, 0.0);
-        }
-        if x_acc && z_acc {
-            // Y
-            phase += 1;
-        }
-        if z_acc && w_bit(state_index, q2) {
-            // Z or Y
-            phase += 2;
-        }
-    }
-    return i_pow(phase);
-}
-
-// Get the exponent of the phase, i^phase, resulting from multiplying the Pauli matrices (x1, z1) and (x2, z2) in that order.
-fn product_phase(x1: bool, z1: bool, x2: bool, z2: bool) -> u32 {
-    let x_1 = x1 && !z1;
-    let y_1 = x1 && z1;
-    let z_1 = !x1 && z1;
-    let x_2 = x2 && !z2;
-    let y_2 = x2 && z2;
-    let z_2 = !x2 && z2;
-    // XY = +iZ
-    // YZ = +iX
-    // ZX = +iY
-    if (x_1 && y_2) || (y_1 && z_2) || (z_1 && x_2) {
-        return 1u;
-    }
-    // YX = -iZ
-    // ZY = -iX
-    // XZ = -iY
-    if (y_1 && x_2) || (z_1 && y_2) || (x_1 && z_2) {
-        return 3u;
-    }
-    return 0u;
+fn differs_at_pivot(w1: u32, w2: u32, row: u32) -> bool {
+    let pivot = row_pivot(row);
+    let b = pivot / BLOCK_SIZE;
+    return ((w_block(w1, b) ^ w_block(w2, b)) & bitmask(pivot % BLOCK_SIZE)) != 0;
 }
 
 
-// The following functions read the pivots, tableau and w_target from params.data, for the steps that have them.
+// The following functions read the rows of the tableau from params.data, for the steps that have them.
+// The tableau is in RREF, and the rows without a pivot are left out.
 //
-// The extended stabilizer tableau is in RREF, laid out column-wise with interleaved x and z columns in the following way:
-// P1 -> x1 z1 x2 z2 ... xn zn | r | c1 c2 ... ct
-// P2 -> x1 z1 x2 z2 ... xn zn | r | c1 c2 ... ct
-// ...
-// Pn -> x1 z1 x2 z2 ... xn zn | r | c1 c2 ... ct
-// See ExtendedTableau in tableau.rs.
+// Each row is laid out as: pivot, phase, c, x (w_block_size() blocks), z (w_block_size() blocks)
+// See ExtendedTableau::serialize_rref in tableau.rs.
 
-// Get the column of the given row's pivot plus one, or 0 if the row has no pivot.
-fn pivot_plus_one(row: u32) -> u32 {
-    return params.data[row];
+fn row_size() -> u32 {
+    return 3 + 2 * w_block_size();
 }
-fn tableau_block(i: u32) -> BitBlock {
-    return params.data[params.n + i];
+// Get the first qubit with a set x bit.
+fn row_pivot(row: u32) -> u32 {
+    return params.data[row * row_size()];
 }
-fn w_target_bit(q: u32) -> bool {
-    let tableau_length = column_block_index(0, 2 * params.n + 1 + params.c_cols);
-    return params.data[params.n + tableau_length + q] == 1;
+// Get the phase, where i^phase is the part of the ratio that is the same for all states and basis states.
+fn row_phase(row: u32) -> u32 {
+    return params.data[row * row_size() + 1];
 }
-
-// Get whether the given row is negative or not, i.e. the contents of the sign bit.
-//
-// This will respect the sign of the s'th state.
-fn row_negative(s: u32, row: u32) -> bool {
-    let row_block_index = row / BLOCK_SIZE;
-    let row_bit_index = row % BLOCK_SIZE;
-    let row_bitmask = bitmask(row_bit_index);
-    var r = tableau_block(r_column_block_index(row_block_index));
-    for (var j: u32 = 0; j < params.c_cols; j += 1) {
-        if (s & (1u << j)) != 0u {
-            r ^= tableau_block(c_column_block_index(row_block_index, j));
-        }
-    }
-    return (r & row_bitmask) != 0u;
+// Get the bitmask where bit j is the j'th c bit.
+fn row_c(row: u32) -> u32 {
+    return params.data[row * row_size() + 2];
 }
-
-// Get the index of the i'th block of the j'th column.
-fn column_block_index(i: u32, j: u32) -> u32 {
-    return j * column_block_length() + i;
+// Get the b'th block of the x bits, packed in the same way as each w in ws.
+fn row_x(row: u32, b: u32) -> BitBlock {
+    return params.data[row * row_size() + 3 + b];
 }
-// Get the index of the i'th block of the column representing the x part of the q'th tensor element.
-fn x_column_block_index(i: u32, q: u32) -> u32 {
-    return column_block_index(i, 2 * q);
-}
-// Get the index of the i'th block of the column representing the z part of the q'th tensor element.
-fn z_column_block_index(i: u32, q: u32) -> u32 {
-    return column_block_index(i, 2 * q + 1);
-}
-// Get the index of the i'th block of the r column.
-fn r_column_block_index(i: u32) -> u32 {
-    return column_block_index(i, params.n + params.n);
-}
-// Get the index of the i'th block of the j'th c column.
-fn c_column_block_index(i: u32, j: u32) -> u32 {
-    return column_block_index(i, params.n + params.n + 1 + j);
-}
-
-// Get the block-length of the columns in the tableau.
-fn column_block_length() -> u32 {
-    return div_ceil(params.n, BLOCK_SIZE);
+// Get the b'th block of the z bits, packed in the same way as each w in ws.
+fn row_z(row: u32, b: u32) -> BitBlock {
+    return params.data[row * row_size() + 3 + w_block_size() + b];
 }
 
 // Get the number of states currently represented by the tableau.
@@ -452,24 +329,18 @@ fn contained_states() -> u32 {
     return 1u << params.c_cols;
 }
 
-// Get the value of the bit corresponding to the j'th column in the `row`th row.
-fn bit(row: u32, j: u32) -> bool {
-    let row_block_index = row / BLOCK_SIZE;
-    let row_bit_index = row % BLOCK_SIZE;
-    let row_bitmask = bitmask(row_bit_index);
-    return (tableau_block(column_block_index(row_block_index, j)) & row_bitmask) != 0u;
-}
-// Get the value of the x bit corresponding to the q'th tensor element in the `row`th row.
-fn x_bit(row: u32, q: u32) -> bool {
-    return bit(row, 2 * q);
-}
-// Get the value of the z bit corresponding to the q'th tensor element in the `row`th row.
-fn z_bit(row: u32, q: u32) -> bool {
-    return bit(row, 2 * q + 1);
-}
-
 fn w_block_size() -> u32 {
     return div_ceil(params.n, BLOCK_SIZE);
+}
+
+// Used in place of a state index to refer to the basis state following the tableau rows in params.data.
+const W_TARGET: u32 = 0xffffffff;
+// Get the b'th block of the given basis state.
+fn w_block(state_index: u32, b: u32) -> BitBlock {
+    if state_index == W_TARGET {
+        return params.data[params.row_count * row_size() + b];
+    }
+    return ws[w_block_size() * state_index + b];
 }
 fn w_bit(state_index: u32, q: u32) -> bool {
     let state_offset = w_block_size() * state_index;
