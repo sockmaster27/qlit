@@ -1,4 +1,4 @@
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use num_complex::Complex;
 use qlit::{BitString, Circuit, CircuitCreationError, Config, Gate::*, MaxThreads};
@@ -1554,6 +1554,25 @@ mod gpu {
             let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
 
             assert_almost_eq(result, expected, &w);
+        }
+    }
+
+    /// The parameters of all these dispatches take up more space than what is uploaded in a single submission.
+    #[test]
+    fn many_dispatches_with_large_tableau() {
+        let mut gates = vec![H(0)];
+        gates.extend([T(0); 20]);
+        let circuit = Circuit::new(300, gates).unwrap();
+
+        for (bit, expected) in [(false, FRAC_1_SQRT_2), (true, -FRAC_1_SQRT_2)] {
+            let mut w = BitString::zero(300);
+            if bit {
+                w.set(0);
+            }
+
+            let result = simulate_circuit_gpu(&w, &circuit, &Config::default());
+
+            assert_almost_eq(result, expected.into(), &w);
         }
     }
 

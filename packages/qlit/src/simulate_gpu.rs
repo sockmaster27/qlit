@@ -1,11 +1,9 @@
 use std::{
     cmp::{max, min},
     mem,
-    sync::{
-        Arc, OnceLock,
-        atomic::{self, AtomicBool},
-    },
-    thread,
+    num::NonZero,
+    ops::Range,
+    sync::{OnceLock, mpsc},
 };
 
 use num_complex::Complex;
@@ -16,7 +14,7 @@ use crate::{
     config::Config,
     plan::{CircuitPlanned, GatePlanned},
     tableau::ExtendedTableau,
-    utils::{INDEX_TOO_LARGE, N_TOO_LARGE, log_debug_info},
+    utils::{INDEX_TOO_LARGE, log_debug_info},
 };
 
 type BitBlock = u32;
@@ -26,8 +24,13 @@ const BLOCK_SIZE: u32 = (BLOCK_SIZE_BYTES * 8) as u32;
 const WORKGROUP_SIZE: u32 = 64;
 const U32_SIZE: u64 = size_of::<u32>() as u64;
 const COMPLEX_SIZE: u64 = 2 * size_of::<f32>() as u64;
-/// The largest number of storage buffers used by any one pipeline, which is that of `apply_gates`.
-const MAX_STORAGE_BUFFERS: u32 = 7;
+/// The number of storage buffers used by each pipeline.
+const MAX_STORAGE_BUFFERS: u32 = 3;
+/// The parameters of each step must start at a multiple of this many u32s.
+/// 256 bytes is the strictest alignment that a device may require.
+const PARAMS_ALIGNMENT: usize = 256 / size_of::<u32>();
+/// Submit the pending steps once their parameters take up this many u32s.
+const MAX_PENDING_PARAMS: usize = (1 << 14) / size_of::<u32>();
 
 /// Initialize the global GPU context.
 ///
@@ -90,12 +93,8 @@ struct GpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
 
-    global_bind_group_layout: wgpu::BindGroupLayout,
-    update_before_h_bind_group_layout: wgpu::BindGroupLayout,
-    fork_apply_piz_gate_bind_group_layout: wgpu::BindGroupLayout,
-    dedup_apply_piz_gate_bind_group_layout: wgpu::BindGroupLayout,
-    apply_gates_bind_group_layout: wgpu::BindGroupLayout,
-    compute_output_bind_group_layout: wgpu::BindGroupLayout,
+    /// The inputs of every pipeline: `ws`, `w_coeffs` and `params`.
+    bind_group_layout: wgpu::BindGroupLayout,
 
     apply_gates_pipeline: wgpu::ComputePipeline,
     fork_apply_piz_gate_pipeline: wgpu::ComputePipeline,
@@ -129,464 +128,108 @@ impl GpuContext {
 
         let shader_module = device.create_shader_module(wgpu::include_wgsl!("simulate_gpu.wgsl"));
 
-        let global_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Global"),
-                entries: &[
-                    // n
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // c_cols
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // ws
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // w_coeffs
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let update_before_h_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Update Before H"),
-                entries: &[
-                    // h_row
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let fork_apply_piz_gate_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Fork Apply Piz Gate"),
-                entries: &[
-                    // qubit
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // ci
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // cz
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let dedup_apply_piz_gate_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Dedup Apply Piz Gate"),
-                entries: &[
-                    // qubit
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // ci
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // cz
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // c
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // tableau
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // pivots
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let apply_gates_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Apply Gates"),
-                entries: &[
-                    // gates
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // qubit_params
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // initial_path_index
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // path
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // ci_params
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // cz_params
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let compute_output_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Compute Output"),
-                entries: &[
-                    // w_target
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // output
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // tableau
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // pivots
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-
-        let apply_gates_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Apply Gates"),
-                bind_group_layouts: &[
-                    Some(&global_bind_group_layout),
-                    Some(&apply_gates_bind_group_layout),
-                ],
-                immediate_size: 0,
-            });
-        let apply_gates_pipeline =
+        let storage_buffer = |binding, read_only| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                // ws
+                storage_buffer(0, false),
+                // w_coeffs
+                storage_buffer(1, false),
+                // params
+                storage_buffer(2, true),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = |entry_point| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Apply Gates"),
-                layout: Some(&apply_gates_pipeline_layout),
+                label: Some(entry_point),
+                layout: Some(&pipeline_layout),
                 module: &shader_module,
-                entry_point: Some("apply_gates"),
+                entry_point: Some(entry_point),
                 cache: None,
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-            });
-
-        let fork_apply_piz_gate_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Fork Apply Piz Gate"),
-                bind_group_layouts: &[
-                    Some(&global_bind_group_layout),
-                    Some(&fork_apply_piz_gate_bind_group_layout),
-                ],
-                immediate_size: 0,
-            });
-        let fork_apply_piz_gate_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Fork Apply Piz Gate"),
-                layout: Some(&fork_apply_piz_gate_pipeline_layout),
-                module: &shader_module,
-                entry_point: Some("fork_apply_piz_gate"),
-                cache: None,
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            });
-
-        let dedup_apply_piz_gate_c_zero_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Dedup Apply Piz Gate C Zero"),
-                layout: Some(&fork_apply_piz_gate_pipeline_layout),
-                module: &shader_module,
-                entry_point: Some("dedup_apply_piz_gate_c_zero"),
-                cache: None,
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            });
-
-        let dedup_apply_piz_gate_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Dedup Apply Piz Gate"),
-                bind_group_layouts: &[
-                    Some(&global_bind_group_layout),
-                    Some(&dedup_apply_piz_gate_bind_group_layout),
-                ],
-                immediate_size: 0,
-            });
-        let dedup_apply_piz_gate_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Dedup Apply Piz Gate"),
-                layout: Some(&dedup_apply_piz_gate_pipeline_layout),
-                module: &shader_module,
-                entry_point: Some("dedup_apply_piz_gate"),
-                cache: None,
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            });
-
-        let update_before_h_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Update Before H"),
-                bind_group_layouts: &[
-                    Some(&global_bind_group_layout),
-                    Some(&update_before_h_bind_group_layout),
-                ],
-                immediate_size: 0,
-            });
-        let update_before_h_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Update Before H"),
-                layout: Some(&update_before_h_pipeline_layout),
-                module: &shader_module,
-                entry_point: Some("update_before_h"),
-                cache: None,
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            });
-
-        let compute_output_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Compute Output"),
-                bind_group_layouts: &[
-                    Some(&global_bind_group_layout),
-                    Some(&compute_output_bind_group_layout),
-                ],
-                immediate_size: 0,
-            });
-        let compute_output_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Compute Output"),
-                layout: Some(&compute_output_pipeline_layout),
-                module: &shader_module,
-                entry_point: Some("compute_output"),
-                cache: None,
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            });
+            })
+        };
 
         GpuContext {
             adapter_info: adapter.get_info(),
+
+            apply_gates_pipeline: pipeline("apply_gates"),
+            fork_apply_piz_gate_pipeline: pipeline("fork_apply_piz_gate"),
+            dedup_apply_piz_gate_c_zero_pipeline: pipeline("dedup_apply_piz_gate_c_zero"),
+            dedup_apply_piz_gate_pipeline: pipeline("dedup_apply_piz_gate"),
+            update_before_h_pipeline: pipeline("update_before_h"),
+            compute_output_pipeline: pipeline("compute_output"),
+
+            bind_group_layout,
             device,
             queue,
-
-            global_bind_group_layout,
-            update_before_h_bind_group_layout,
-            fork_apply_piz_gate_bind_group_layout,
-            dedup_apply_piz_gate_bind_group_layout,
-            apply_gates_bind_group_layout,
-            compute_output_bind_group_layout,
-
-            apply_gates_pipeline,
-            fork_apply_piz_gate_pipeline,
-            dedup_apply_piz_gate_c_zero_pipeline,
-            dedup_apply_piz_gate_pipeline,
-            update_before_h_pipeline,
-            compute_output_pipeline,
         }
     }
 }
 
+/// Simulates a circuit by keeping a large batch of states in GPU memory, and updating all of them in parallel.
+///
+/// The work is divided like this:
+/// - The GPU holds the states, i.e. a basis state and its coefficient for each (`ws` and `w_coeffs`).
+/// - The CPU holds the tableau, which is shared by all the states.
+///
+/// The CPU goes through the circuit gate by gate, updating the tableau as it goes,
+/// and writing down a list of steps for the GPU to perform on the states.
+/// A [`Step`] is one of the entry points in `simulate_gpu.wgsl`, along with all the [`Params`] it needs.
+/// Once in a while, the steps written down so far are submitted to the GPU, which performs them in order.
 pub struct GpuSimulator<'a> {
-    circuit: &'a CircuitPlanned,
-
     gpu: &'static GpuContext,
-    encoder: wgpu::CommandEncoder,
+    circuit: &'a CircuitPlanned,
+    /// The basis state to compute the coefficient of, with one element per qubit.
+    w_target: Vec<u32>,
 
-    max_c_cols: u32,
-
-    /// The extended stabilizer tableau, which is only ever mutated here on the CPU.
-    /// The parts of it needed by the GPU are uploaded (read-only) on demand.
     tableau: ExtendedTableau,
+    /// Gates that have been applied to the tableau, but not yet written down as a step.
+    /// Consecutive gates are gathered here, so they can be applied to the states in a single step.
+    gates: Vec<u32>,
 
-    c_cols_buf: wgpu::Buffer,
+    /// The steps that have not yet been submitted to the GPU.
+    steps: Vec<Step>,
+    /// The encoded parameters of all of `steps`.
+    params: Vec<u32>,
+
     ws_buf: wgpu::Buffer,
     w_coeffs_buf: wgpu::Buffer,
-    global_bind_group: wgpu::BindGroup,
-
-    tableau_buf: wgpu::Buffer,
-    pivots_buf: wgpu::Buffer,
-
-    path_buf: wgpu::Buffer,
-    apply_gates_bind_group_index: usize,
-    apply_gates_bind_groups: Vec<Option<wgpu::BindGroup>>,
-
-    h_row_buf: wgpu::Buffer,
-    update_before_h_bind_group: wgpu::BindGroup,
-
-    output_buf: wgpu::Buffer,
-    output_read_buf: wgpu::Buffer,
-    compute_output_bind_group: wgpu::BindGroup,
+    /// Used for reading `w_coeffs` back to the CPU.
+    read_buf: wgpu::Buffer,
+}
+struct Step {
+    pipeline: &'static wgpu::ComputePipeline,
+    workgroups: u32,
+    /// The range of [`GpuSimulator::params`] holding the parameters of this step.
+    params: Range<usize>,
+}
+/// The parameters of a single step, see `Params` in the shader.
+#[derive(Default)]
+struct Params {
+    qubit: u32,
+    ci: Complex<f64>,
+    cz: Complex<f64>,
+    c: u32,
+    ratio: Complex<f64>,
+    c_mask: u32,
+    gate_count: u32,
+    data: Vec<u32>,
 }
 impl<'a> GpuSimulator<'a> {
     /// The log2 (rounded down) of the largest batch size supported by the GPU,
@@ -616,22 +259,9 @@ impl<'a> GpuSimulator<'a> {
     /// The simulator's allocations in CPU memory roughly mirror a subset of these buffers,
     /// so `budget` serves as an approximate upper bound on those as well.
     ///
-    /// This leaves out the buffers describing the circuit, since those depend on how it's planned,
-    /// as well as short-lived staging buffers.
+    /// This leaves out the parameters of the steps, which are short-lived.
     fn max_states_in_gpu_memory(n: u32, budget: u64) -> u64 {
-        // The number of states must fit in a u32, which bounds the number of c columns.
-        let tableau_buf = u64::from(tableau_block_length(n, u32::BITS)) * BLOCK_SIZE_BYTES;
-        let pivots_buf = U32_SIZE * u64::from(n);
-        let h_row_buf = u64::from(h_row_length(n)) * U32_SIZE;
-        let w_target_buf = w_size(n);
-        let fixed = tableau_buf + pivots_buf + h_row_buf + w_target_buf;
-
-        let ws_buf = w_size(n);
-        let w_coeffs_buf = COMPLEX_SIZE;
-        let output_buf = COMPLEX_SIZE;
-        let per_state = ws_buf + w_coeffs_buf + output_buf;
-
-        budget.saturating_sub(fixed) / per_state
+        budget / (w_size(n) + COMPLEX_SIZE)
     }
 
     /// Create a new simulator running on the global GPU context, checked and logged according to `config`.
@@ -639,719 +269,331 @@ impl<'a> GpuSimulator<'a> {
     /// # Panics
     /// If `config.require_hardware_gpu` is set, and only a software GPU adapter is available.
     pub fn new(circuit: &'a CircuitPlanned, w: &BitString, config: &Config) -> Self {
+        let n = circuit.qubits();
+        let max_states: u64 = 1 << circuit.fork_gates();
+
         let gpu = get_gpu(config);
-        let n: u32 = circuit.qubits();
-        let batch_size_log2 = circuit.fork_gates();
-        let path_length: u32 = circuit
-            .sequential_gates()
-            .try_into()
-            .expect("Number of non-clifford gates exceeds maximum supported by GPU simulator");
-        debug_assert!(
-            batch_size_log2 < 32,
-            "batch_size_log2 must be strictly less than 32 to avoid overflow in max_batches"
-        );
-        let max_c_cols: u32 = batch_size_log2
-            .try_into()
-            .expect("batch_size_log2 exceeds maximum supported by GPU simulator");
-        let max_batches: u32 = 1 << max_c_cols;
-        let max_batches_u64: u64 = max_batches.into();
-
-        let tableau = ExtendedTableau::zero(n.try_into().expect(N_TOO_LARGE), batch_size_log2);
-
-        let encoder = gpu.device.create_command_encoder(&Default::default());
-
-        let n_buf = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("n"),
-                contents: &n.to_ne_bytes(),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let c_cols_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("c_cols"),
-            size: U32_SIZE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let ws_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ws"),
-            size: w_size(n) * max_batches_u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let w_coeffs_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("w_coeffs"),
-            size: COMPLEX_SIZE * max_batches_u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let global_bind_group =
-            Self::new_global_bind_group(gpu, &n_buf, &c_cols_buf, &ws_buf, &w_coeffs_buf);
-
-        let tableau_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tableau"),
-            size: u64::from(tableau_block_length(n, max_c_cols)) * BLOCK_SIZE_BYTES,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        // See `pivots` in the shader.
-        let pivots_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pivots"),
-            size: U32_SIZE * u64::from(n),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let path_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("path"),
-            // Buffers must not be zero-sized, so we allocate at least 1 block even if path_length is 0.
-            size: U32_SIZE * max(1, path_length.into()),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let apply_gates_bind_groups =
-            Self::apply_gates_bind_groups(gpu, circuit, path_length, &path_buf);
-
-        // See `HRow` in the shader.
-        let h_row_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("h_row"),
-            size: u64::from(h_row_length(n)) * U32_SIZE,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let update_before_h_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Update Before H Bind Group"),
-            layout: &gpu.update_before_h_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: h_row_buf.as_entire_binding(),
-            }],
-        });
-
-        let w_target_buf = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("w_target"),
-                contents: &encode_bitstring(w.iter()),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let output_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("output"),
-            size: COMPLEX_SIZE * max_batches_u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let output_read_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("output (Read)"),
-            size: COMPLEX_SIZE * max_batches_u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let compute_output_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Compute Output"),
-            layout: &gpu.compute_output_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: w_target_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: output_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: tableau_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: pivots_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        Self {
-            circuit,
-
-            gpu,
-            encoder,
-
-            max_c_cols,
-
-            tableau,
-
-            c_cols_buf,
-            ws_buf,
-            w_coeffs_buf,
-            global_bind_group,
-
-            tableau_buf,
-            pivots_buf,
-
-            path_buf,
-            apply_gates_bind_group_index: 0,
-            apply_gates_bind_groups,
-
-            h_row_buf,
-            update_before_h_bind_group,
-
-            output_buf,
-            output_read_buf,
-            compute_output_bind_group,
-        }
-    }
-
-    fn new_global_bind_group(
-        gpu: &GpuContext,
-        n_buf: &wgpu::Buffer,
-        c_cols_buf: &wgpu::Buffer,
-        ws_buf: &wgpu::Buffer,
-        w_coeffs_buf: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
-        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Global"),
-            layout: &gpu.global_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: n_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: c_cols_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: ws_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: w_coeffs_buf.as_entire_binding(),
-                },
-            ],
-        })
-    }
-
-    fn apply_gates_bind_groups(
-        gpu: &GpuContext,
-        circuit: &CircuitPlanned,
-        path_length: u32,
-        path_buf: &wgpu::Buffer,
-    ) -> Vec<Option<wgpu::BindGroup>> {
-        use GatePlanned::*;
-
-        let mut bind_groups = Vec::new();
-
-        let mut gates = Vec::new();
-        let mut qubit_params = Vec::new();
-
-        // The coefficients of every P gate on the path, indexed by path_index in the shader.
-        let (mut ci_params, mut cz_params): (Vec<_>, Vec<_>) = circuit
-            .gates()
-            .iter()
-            .filter_map(|&gate| match gate {
-                PizSequential(ci, cz, _) => Some((ci, cz)),
-                _ => None,
+        let buffer = |label, size, usage| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
             })
-            .take(path_length as usize)
-            .unzip();
-        // Buffers must not be zero-sized, so we allocate at least 1 element even if path_length is 0.
-        if ci_params.is_empty() {
-            ci_params.push(Complex::ZERO);
-            cz_params.push(Complex::ZERO);
-        }
-        let ci_params_buf = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ci_params"),
-                contents: &encode_complex(ci_params),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let cz_params_buf = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("cz_params"),
-                contents: &encode_complex(cz_params),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-
-        fn commit_buffer(
-            gpu: &GpuContext,
-            gates: &mut Vec<u32>,
-            qubit_params: &mut Vec<u32>,
-            path_buf: &wgpu::Buffer,
-            ci_params_buf: &wgpu::Buffer,
-            cz_params_buf: &wgpu::Buffer,
-            initial_path_index: u32,
-            bind_groups: &mut Vec<Option<wgpu::BindGroup>>,
-        ) {
-            if gates.is_empty() {
-                bind_groups.push(None);
-                return;
-            }
-
-            let gates_buf = gpu
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("gates"),
-                    contents: &encode_u32s(gates),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
-            let qubit_params_buf =
-                gpu.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("qubit_params"),
-                        contents: &encode_u32s(qubit_params),
-                        usage: wgpu::BufferUsages::STORAGE,
-                    });
-            let initial_path_index_buf =
-                gpu.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("initial_path_index"),
-                        contents: &initial_path_index.to_ne_bytes(),
-                        usage: wgpu::BufferUsages::UNIFORM,
-                    });
-            let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Apply Gates"),
-                layout: &gpu.apply_gates_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: gates_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: qubit_params_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: initial_path_index_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: path_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: ci_params_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: cz_params_buf.as_entire_binding(),
-                    },
-                ],
-            });
-            bind_groups.push(Some(bind_group));
-            gates.clear();
-            qubit_params.clear();
-        }
-
-        let mut initial_path_index = 0;
-        let mut path_index: u32 = 0;
-        for &gate in circuit.gates() {
-            match gate {
-                Cnot(a, b) => {
-                    gates.push(0);
-                    qubit_params.push(a);
-                    qubit_params.push(b);
-                }
-                Cz(a, b) => {
-                    gates.push(1);
-                    qubit_params.push(a);
-                    qubit_params.push(b);
-                }
-                X(a) => {
-                    gates.push(2);
-                    qubit_params.push(a);
-                }
-                Y(a) => {
-                    gates.push(3);
-                    qubit_params.push(a);
-                }
-                Z(a) => {
-                    gates.push(4);
-                    qubit_params.push(a);
-                }
-                S(a) => {
-                    gates.push(5);
-                    qubit_params.push(a);
-                }
-                Sdg(a) => {
-                    gates.push(6);
-                    qubit_params.push(a);
-                }
-                PizSequential(_, _, a) => {
-                    gates.push(7);
-                    qubit_params.push(a);
-                    path_index += 1;
-                }
-                // These are dispatched separately, splitting the gates into segments.
-                // The effect of H on ws and w_coeffs is handled by update_before_h.
-                H(_) | PizFork(_, _, _) | PizDeduplicate(_, _, _, _) => {
-                    commit_buffer(
-                        gpu,
-                        &mut gates,
-                        &mut qubit_params,
-                        path_buf,
-                        &ci_params_buf,
-                        &cz_params_buf,
-                        initial_path_index,
-                        &mut bind_groups,
-                    );
-                    initial_path_index = path_index;
-                }
-            }
-        }
-        commit_buffer(
+        };
+        use wgpu::BufferUsages as Usage;
+        Self {
             gpu,
-            &mut gates,
-            &mut qubit_params,
-            path_buf,
-            &ci_params_buf,
-            &cz_params_buf,
-            initial_path_index,
-            &mut bind_groups,
-        );
-        bind_groups
+            circuit,
+            w_target: w.iter().map(u32::from).collect(),
+
+            tableau: ExtendedTableau::zero(index(n), circuit.fork_gates()),
+            gates: Vec::new(),
+
+            steps: Vec::new(),
+            params: Vec::new(),
+
+            ws_buf: buffer(
+                "ws",
+                w_size(n) * max_states,
+                Usage::STORAGE | Usage::COPY_DST,
+            ),
+            w_coeffs_buf: buffer(
+                "w_coeffs",
+                COMPLEX_SIZE * max_states,
+                Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
+            ),
+            read_buf: buffer(
+                "read",
+                COMPLEX_SIZE * max_states,
+                Usage::MAP_READ | Usage::COPY_DST,
+            ),
+        }
     }
 
     pub fn run(&mut self, path: &[bool]) -> Complex<f64> {
         use GatePlanned::*;
 
-        self.gpu
-            .queue
-            .write_buffer(&self.path_buf, 0, &encode_bitstring(path.iter().copied()));
         self.zero();
-        let mut path_index = 0;
+        // The part of the coefficients that is the same for all states.
+        let mut shared_coeff = Complex::<f64>::ONE;
+        let mut path = path.iter();
         for &gate in self.circuit.gates() {
             match gate {
-                // The tableau is updated on the CPU right away,
-                // while the effect on ws and w_coeffs is applied on the GPU in batches by dispatch_gates.
-                X(a) => self.tableau.apply_x_gate(index(a)),
-                Y(a) => self.tableau.apply_y_gate(index(a)),
-                Z(a) => self.tableau.apply_z_gate(index(a)),
-                S(a) => self.tableau.apply_s_gate(index(a)),
-                Sdg(a) => self.tableau.apply_sdg_gate(index(a)),
-                Cnot(a, b) => self.tableau.apply_cnot_gate(index(a), index(b)),
-                Cz(a, b) => self.tableau.apply_cz_gate(index(a), index(b)),
+                Cnot(a, b) => {
+                    self.tableau.apply_cnot_gate(index(a), index(b));
+                    self.gates.extend([0, a, b]);
+                }
+                Cz(a, b) => {
+                    self.tableau.apply_cz_gate(index(a), index(b));
+                    self.gates.extend([1, a, b]);
+                }
+                X(a) => {
+                    self.tableau.apply_x_gate(index(a));
+                    self.gates.extend([2, a, 0]);
+                }
+                Y(a) => {
+                    self.tableau.apply_y_gate(index(a));
+                    self.gates.extend([3, a, 0]);
+                }
+                Z(a) => self.apply_z_gate(a),
+                S(a) => {
+                    self.tableau.apply_s_gate(index(a));
+                    self.gates.extend([5, a, 0]);
+                }
+                Sdg(a) => {
+                    self.tableau.apply_sdg_gate(index(a));
+                    self.gates.extend([6, a, 0]);
+                }
+                PizSequential(ci, cz, a) => {
+                    if *path.next().expect("path is too short") {
+                        self.apply_z_gate(a);
+                        shared_coeff *= cz;
+                    } else {
+                        shared_coeff *= ci;
+                    }
+                }
                 H(a) => {
-                    self.dispatch_gates();
+                    self.finish_gates();
                     self.update_before_h(a);
                     self.tableau.apply_h_gate(index(a));
-                    // Submit everything up to this point,
-                    // to get the GPU started on it while the CPU continues working on the tableau.
-                    self.submit_encoder();
-                }
-                PizSequential(_, _, a) => {
-                    if path[path_index] {
-                        self.tableau.apply_z_gate(index(a));
-                    }
-                    path_index += 1;
                 }
                 PizFork(ci, cz, a) => {
-                    self.dispatch_gates();
+                    self.finish_gates();
                     self.fork_apply_piz_gate(ci, cz, a);
                 }
-                PizDeduplicate(0, ci, cz, a) => {
-                    self.dispatch_gates();
-                    self.dedup_apply_piz_gate_c_zero(ci, cz, a);
-                }
                 PizDeduplicate(c, ci, cz, a) => {
-                    self.dispatch_gates();
-                    self.upload_tableau();
+                    self.finish_gates();
                     self.dedup_apply_piz_gate(c, ci, cz, a);
                 }
             }
         }
-        self.dispatch_gates();
-        self.upload_tableau();
+        self.finish_gates();
         self.compute_output();
-        self.submit_encoder();
+        self.submit();
 
-        let done1 = Arc::new(AtomicBool::new(false));
-        let done2 = Arc::clone(&done1);
-        let handle = thread::current();
-
-        self.output_read_buf
-            .map_async(wgpu::MapMode::Read, .., move |r| {
-                r.expect("Failed to get output from GPU");
-
-                done1.store(true, atomic::Ordering::Relaxed);
-                handle.unpark();
-            });
-        self.gpu
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .unwrap();
-
-        while !done2.load(atomic::Ordering::Acquire) {
-            thread::park();
-        }
-
-        let res = {
-            let output_data = &self
-                .output_read_buf
-                .get_mapped_range(..)
-                .expect("failed to load output from GPU");
-            bytes_to_complex(output_data).sum()
-        };
-        self.output_read_buf.unmap();
-
-        res
+        shared_coeff * self.sum_w_coeffs()
     }
 
+    /// Reset to a single state, being the zero state.
     fn zero(&mut self) {
         self.tableau.reset_zero();
-        self.apply_gates_bind_group_index = 0;
-
-        self.encoder.clear_buffer(&self.ws_buf, 0, None);
-        self.encoder.clear_buffer(&self.c_cols_buf, 0, None);
-        upload(
-            self.gpu,
-            &mut self.encoder,
+        let queue = &self.gpu.queue;
+        queue.write_buffer(
+            &self.ws_buf,
+            0,
+            &vec![0; w_size(self.circuit.qubits()) as usize],
+        );
+        queue.write_buffer(
             &self.w_coeffs_buf,
-            &encode_complex([Complex::ONE]),
+            0,
+            &encode(&encode_complex(Complex::ONE)),
         );
     }
 
-    fn dispatch_gates(&mut self) {
-        match &self.apply_gates_bind_groups[self.apply_gates_bind_group_index] {
-            Some(bind_group) => {
-                let workgroups = self.contained_states().div_ceil(WORKGROUP_SIZE);
-                let mut pass = self.encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.gpu.apply_gates_pipeline);
-                pass.set_bind_group(0, &self.global_bind_group, &[]);
-                pass.set_bind_group(1, bind_group, &[]);
-                pass.dispatch_workgroups(workgroups, 1, 1);
-            }
-            None => {
-                // No gates to apply - dispatching an empty buffer will fail.
-            }
+    fn apply_z_gate(&mut self, a: u32) {
+        self.tableau.apply_z_gate(index(a));
+        self.gates.extend([4, a, 0]);
+    }
+
+    /// Write down the gates gathered so far as a step.
+    fn finish_gates(&mut self) {
+        if self.gates.is_empty() {
+            return;
         }
-        self.apply_gates_bind_group_index += 1;
-    }
-
-    /// Submits everything in the current command encoder to the GPU and resets the encoder.
-    fn submit_encoder(&mut self) {
-        let new_encoder = self.gpu.device.create_command_encoder(&Default::default());
-        let encoder = mem::replace(&mut self.encoder, new_encoder);
-        self.gpu.queue.submit([encoder.finish()]);
-    }
-
-    /// Bring the CPU-side tableau into RREF and upload it to the GPU along with its pivots.
-    fn upload_tableau(&mut self) {
-        let (blocks, pivots) = self.tableau.serialize_rref();
-        upload(
-            self.gpu,
-            &mut self.encoder,
-            &self.tableau_buf,
-            &encode_u32s(&blocks),
-        );
-        upload(
-            self.gpu,
-            &mut self.encoder,
-            &self.pivots_buf,
-            &encode_u32s(&pivots),
-        );
-    }
-
-    fn dedup_apply_piz_gate_c_zero(&mut self, ci: Complex<f64>, cz: Complex<f64>, a: u32) {
-        let bind_group = self.piz_bind_group(
-            &self.gpu.fork_apply_piz_gate_bind_group_layout,
-            "Dedup Apply Piz Gate C Zero Bind Group",
-            ci,
-            cz,
-            a,
-            None,
-        );
-
-        let workgroups = self.contained_states().div_ceil(WORKGROUP_SIZE);
-        let mut pass = self.encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&self.gpu.dedup_apply_piz_gate_c_zero_pipeline);
-        pass.set_bind_group(0, &self.global_bind_group, &[]);
-        pass.set_bind_group(1, &bind_group, &[]);
-        pass.dispatch_workgroups(workgroups, 1, 1);
-    }
-
-    /// Assumes that the tableau has just been uploaded with [`Self::upload_tableau`].
-    fn dedup_apply_piz_gate(&mut self, c: usize, ci: Complex<f64>, cz: Complex<f64>, a: u32) {
-        let bind_group = self.piz_bind_group(
-            &self.gpu.dedup_apply_piz_gate_bind_group_layout,
-            "Dedup Apply Piz Gate Bind Group",
-            ci,
-            cz,
-            a,
-            Some(c as u32),
-        );
-
-        // One thread per pair of states.
-        let workgroups = (self.contained_states() / 2).div_ceil(WORKGROUP_SIZE);
-        let mut pass = self.encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&self.gpu.dedup_apply_piz_gate_pipeline);
-        pass.set_bind_group(0, &self.global_bind_group, &[]);
-        pass.set_bind_group(1, &bind_group, &[]);
-        pass.dispatch_workgroups(workgroups, 1, 1);
-    }
-
-    /// Creates the group 1 bind group shared by the piz gate kernels.
-    fn piz_bind_group(
-        &self,
-        layout: &wgpu::BindGroupLayout,
-        label: &str,
-        ci: Complex<f64>,
-        cz: Complex<f64>,
-        a: u32,
-        c: Option<u32>,
-    ) -> wgpu::BindGroup {
-        let uniform = |label: &str, contents: &[u8]| {
-            self.gpu
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents,
-                    usage: wgpu::BufferUsages::UNIFORM,
-                })
-        };
-        let qubit_buf = uniform("qubit", &a.to_ne_bytes());
-        let ci_buf = uniform("ci", &encode_complex([ci]));
-        let cz_buf = uniform("cz", &encode_complex([cz]));
-        let c_buf = c.map(|c| uniform("c", &c.to_ne_bytes()));
-
-        let mut entries = vec![
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: qubit_buf.as_entire_binding(),
+        let gates = mem::take(&mut self.gates);
+        self.add_step(
+            &self.gpu.apply_gates_pipeline,
+            Params {
+                gate_count: (gates.len() / 3) as u32,
+                data: gates,
+                ..Default::default()
             },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: ci_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: cz_buf.as_entire_binding(),
-            },
-        ];
-        if let Some(c_buf) = &c_buf {
-            entries.extend([
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: c_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.tableau_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.pivots_buf.as_entire_binding(),
-                },
-            ]);
-        }
+        );
+    }
 
-        self.gpu
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout,
-                entries: &entries,
-            })
+    /// Update the states in preparation for applying an H gate to the a'th qubit.
+    fn update_before_h(&mut self, a: u32) {
+        // If there is no such row, all the ratios are zero.
+        let row = self.tableau.flipped_bit_row(index(a));
+        let (ratio, c_mask, z) = row.map_or_else(Default::default, |r| (r.ratio, r.c_mask, r.z));
+        self.add_step(
+            &self.gpu.update_before_h_pipeline,
+            Params {
+                qubit: a,
+                ratio,
+                c_mask,
+                data: z,
+                ..Default::default()
+            },
+        );
     }
 
     fn fork_apply_piz_gate(&mut self, ci: Complex<f64>, cz: Complex<f64>, a: u32) {
-        debug_assert!(
-            self.tableau.c_cols() < index(self.max_c_cols),
-            "Cannot fork beyond max_c_cols"
+        self.add_step(
+            &self.gpu.fork_apply_piz_gate_pipeline,
+            Params {
+                qubit: a,
+                ci,
+                cz,
+                ..Default::default()
+            },
         );
-
-        let bind_group = self.piz_bind_group(
-            &self.gpu.fork_apply_piz_gate_bind_group_layout,
-            "Fork Apply Piz Gate Bind Group",
-            ci,
-            cz,
-            a,
-            None,
-        );
-
-        let workgroups = self.contained_states().div_ceil(WORKGROUP_SIZE);
-        let mut pass = self.encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&self.gpu.fork_apply_piz_gate_pipeline);
-        pass.set_bind_group(0, &self.global_bind_group, &[]);
-        pass.set_bind_group(1, &bind_group, &[]);
-        pass.dispatch_workgroups(workgroups, 1, 1);
-        drop(pass);
-
         self.tableau.fork_apply_z_gate(index(a));
-        upload(
-            self.gpu,
-            &mut self.encoder,
-            &self.c_cols_buf,
-            &(self.tableau.c_cols() as u32).to_ne_bytes(),
+    }
+
+    fn dedup_apply_piz_gate(&mut self, c: usize, ci: Complex<f64>, cz: Complex<f64>, a: u32) {
+        let (pipeline, data) = if c == 0 {
+            (&self.gpu.dedup_apply_piz_gate_c_zero_pipeline, Vec::new())
+        } else {
+            (
+                &self.gpu.dedup_apply_piz_gate_pipeline,
+                self.encode_tableau(),
+            )
+        };
+        self.add_step(
+            pipeline,
+            Params {
+                qubit: a,
+                ci,
+                cz,
+                c: c as u32,
+                data,
+                ..Default::default()
+            },
         );
     }
 
-    /// Update ws and w_coeffs in preparation for applying an H gate to the a'th qubit.
-    ///
-    /// Of the tableau, this only needs the single row with its pivot in the a'th column,
-    /// so only what is needed from that row is uploaded to the GPU.
-    fn update_before_h(&mut self, a: u32) {
-        // See `HRow` in the shader.
-        let mut h_row = a.to_ne_bytes().to_vec();
-        match self.tableau.flipped_bit_row(index(a)) {
-            Some(row) => {
-                h_row.extend(encode_complex([row.ratio]));
-                h_row.extend(row.c_mask.to_ne_bytes());
-                h_row.extend(encode_u32s(&row.z));
-            }
-            // A zero ratio stays zero no matter the sign, so the remaining fields don't matter.
-            None => h_row.extend(encode_complex([Complex::ZERO])),
-        }
-        upload(self.gpu, &mut self.encoder, &self.h_row_buf, &h_row);
-
-        let workgroups = self.contained_states().div_ceil(WORKGROUP_SIZE);
-        let mut pass = self.encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&self.gpu.update_before_h_pipeline);
-        pass.set_bind_group(0, &self.global_bind_group, &[]);
-        pass.set_bind_group(1, &self.update_before_h_bind_group, &[]);
-        pass.dispatch_workgroups(workgroups, 1, 1);
-    }
-
-    /// Assumes that the tableau has just been uploaded with [`Self::upload_tableau`].
+    /// Replace `w_coeffs` with the contribution of each state to the final result.
     fn compute_output(&mut self) {
-        let workgroups = self.contained_states().div_ceil(WORKGROUP_SIZE);
-        let mut pass = self.encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&self.gpu.compute_output_pipeline);
-        pass.set_bind_group(0, &self.global_bind_group, &[]);
-        pass.set_bind_group(1, &self.compute_output_bind_group, &[]);
-        pass.dispatch_workgroups(workgroups, 1, 1);
-        drop(pass);
-
-        self.encoder
-            .copy_buffer_to_buffer(&self.output_buf, 0, &self.output_read_buf, 0, None);
+        let mut data = self.encode_tableau();
+        data.extend(&self.w_target);
+        self.add_step(
+            &self.gpu.compute_output_pipeline,
+            Params {
+                data,
+                ..Default::default()
+            },
+        );
     }
 
-    /// Get the number of states currently represented by the tableau.
-    fn contained_states(&self) -> u32 {
-        self.tableau.contained_states() as u32
+    /// Bring the tableau into RREF, and get its pivots followed by the tableau itself.
+    fn encode_tableau(&mut self) -> Vec<u32> {
+        let (blocks, mut pivots) = self.tableau.serialize_rref();
+        pivots.extend(blocks);
+        pivots
+    }
+
+    /// Write down a step to be performed on all the current states.
+    fn add_step(&mut self, pipeline: &'static wgpu::ComputePipeline, params: Params) {
+        let start = self.params.len();
+        self.params
+            .extend([self.circuit.qubits(), self.tableau.c_cols() as u32]);
+        params.encode(&mut self.params);
+        let end = self.params.len().next_multiple_of(PARAMS_ALIGNMENT);
+        self.params.resize(end, 0);
+
+        let states = self.tableau.contained_states() as u32;
+        self.steps.push(Step {
+            pipeline,
+            workgroups: states.div_ceil(WORKGROUP_SIZE),
+            params: start..end,
+        });
+
+        // Get the GPU started on these steps, while the CPU continues writing down the next ones.
+        if self.params.len() >= MAX_PENDING_PARAMS {
+            self.submit();
+        }
+    }
+
+    /// Send all the steps written down so far to the GPU.
+    /// This doesn't wait for them to finish.
+    fn submit(&mut self) {
+        let device = &self.gpu.device;
+        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("params"),
+            contents: &encode(&self.params),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        for step in &self.steps {
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.gpu.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.ws_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.w_coeffs_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &params_buf,
+                            offset: step.params.start as u64 * U32_SIZE,
+                            size: NonZero::new(step.params.len() as u64 * U32_SIZE),
+                        }),
+                    },
+                ],
+            });
+            pass.set_pipeline(step.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(step.workgroups, 1, 1);
+        }
+        drop(pass);
+        self.gpu.queue.submit([encoder.finish()]);
+
+        self.steps.clear();
+        self.params.clear();
+    }
+
+    /// Wait for the GPU to perform all submitted steps, and get the sum of `w_coeffs`.
+    fn sum_w_coeffs(&self) -> Complex<f64> {
+        let device = &self.gpu.device;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&self.w_coeffs_buf, 0, &self.read_buf, 0, None);
+        self.gpu.queue.submit([encoder.finish()]);
+
+        let (sender, receiver) = mpsc::channel();
+        self.read_buf
+            .map_async(wgpu::MapMode::Read, .., move |result| {
+                // The receiver is only gone if the simulation has already panicked.
+                let _ = sender.send(result);
+            });
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        receiver
+            .recv()
+            .unwrap()
+            .expect("Failed to get output from GPU");
+
+        let sum = {
+            let w_coeffs = self
+                .read_buf
+                .get_mapped_range(..)
+                .expect("failed to load output from GPU");
+            bytes_to_complex(&w_coeffs).sum()
+        };
+        self.read_buf.unmap();
+        sum
     }
 }
-
-/// Record a copy of `data` into the start of `dst` in `encoder`.
-///
-/// Unlike [`wgpu::Queue::write_buffer`], which takes effect before all commands of the next submission,
-/// this is ordered with respect to the other commands recorded in the encoder,
-/// so the same buffer can be safely updated several times within one submission.
-fn upload(gpu: &GpuContext, encoder: &mut wgpu::CommandEncoder, dst: &wgpu::Buffer, data: &[u8]) {
-    if data.is_empty() {
-        return;
+impl Params {
+    /// Append the parameters to `out`, in the order that they're declared in the shader.
+    fn encode(self, out: &mut Vec<u32>) {
+        out.push(self.qubit);
+        out.extend(encode_complex(self.ci));
+        out.extend(encode_complex(self.cz));
+        out.push(self.c);
+        out.extend(encode_complex(self.ratio));
+        out.push(self.c_mask);
+        out.push(self.gate_count);
+        out.extend(self.data);
     }
-    let staging = gpu
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Upload"),
-            contents: data,
-            usage: wgpu::BufferUsages::COPY_SRC,
-        });
-    encoder.copy_buffer_to_buffer(&staging, 0, dst, 0, data.len() as u64);
 }
 
 /// Convert a qubit index to usize.
@@ -1364,46 +606,14 @@ fn w_size(n: u32) -> u64 {
     u64::from(n.div_ceil(BLOCK_SIZE)) * BLOCK_SIZE_BYTES
 }
 
-/// Get the length of `HRow` in the shader, in u32s.
-fn h_row_length(n: u32) -> u32 {
-    // qubit, ratio (2) and c_mask, followed by a z bit per qubit.
-    4 + n.div_ceil(BLOCK_SIZE)
-}
-
-/// Get the block-length of the columns in the tableau.
-fn column_block_length(n: u32) -> u32 {
-    n.div_ceil(BLOCK_SIZE)
-}
-/// Get the length of the tableau in blocks, with room for `max_c_cols` c columns.
-fn tableau_block_length(n: u32, max_c_cols: u32) -> u32 {
-    column_block_length(n) * (n + n + 1 + max_c_cols)
-}
-
-/// Encode u32 values using native endianness.
-fn encode_u32s(values: &[u32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_ne_bytes()).collect()
-}
-
-fn encode_bitstring<T>(bits: T) -> Vec<u8>
-where
-    T: Iterator<Item = bool>,
-{
-    bits.map(|b| if b { 1u32 } else { 0u32 })
-        .flat_map(|b| b.to_ne_bytes())
-        .collect()
-}
-
-/// Encode complex values as a sequence of WGSL `Complex` structs (pairs of f32) using native endianness.
+/// Encode a complex number as the WGSL struct `Complex`.
 /// Note that the values are narrowed from f64 to f32 precision.
-fn encode_complex<T>(values: T) -> Vec<u8>
-where
-    T: IntoIterator<Item = Complex<f64>>,
-{
-    values
-        .into_iter()
-        .flat_map(|c| [c.re as f32, c.im as f32])
-        .flat_map(|x| x.to_ne_bytes())
-        .collect()
+fn encode_complex(c: Complex<f64>) -> [u32; 2] {
+    [c.re, c.im].map(|x| (x as f32).to_bits())
+}
+/// Get the bytes of the given values, using native endianness.
+fn encode(values: &[u32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_ne_bytes()).collect()
 }
 
 /// Convert the contents of a slice of bytes into an iterator over Complex<f32> using native endianness.
