@@ -177,6 +177,9 @@ fn dedup_apply_piz_gate(
     w_coeffs[i.y] = add(mul(params.ci, w_coeffs[i.y]), mul(params.cz, z_coeff2));
 }
 
+// Get the m'th pair of state indices of the form (i, i ^ c), where c must be non-zero.
+// As m goes from 0 to contained_states() / 2, every state occurs in exactly one pair,
+// so each thread can update both states of its pair without interfering with the others.
 fn xor_pair(m: u32, c: u32) -> vec2<u32> {
     let low_mask = (1u << countTrailingZeros(c)) - 1;
     let high_bits = (m & ~low_mask) << 1;
